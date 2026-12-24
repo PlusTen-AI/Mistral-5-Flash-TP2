@@ -27,6 +27,8 @@ fitq2.py byte for byte; FITQ NOTICE) as quant/m5f/kl/evalkl_m5f.py Pack(form="fi
   With the drafter sidecar (drafter.json in the folder: tools/drafter_nvfp4.py) the MTP linears it replaces are its NVFP4
   weights (fp32 e2m1 · e4m3 · g, bf16 activations, fp32 sums — the engine's W4A16 Lin) and the drafter's logits come from
   its NVFP4 output_draft (bf16 e2m1 · e4m3 — exact — fp32 sums, × g: the engine's order of the scale).
+With the ablit sidecar (ablit.json in the folder: tools/ablit_sidecar.py) the 80 linears it names get the engine's
+rank-1 correction after their output (− c·q·(z·x) on each TP2 partial's input half, then the bf16 all-reduce).
 Decoder (--decoder): exl3 = exllamav3's LinearEXL3.get_weight_tensor (fp16 (in, out); DeepSeek-V4.1's dsv41_kl.py
 Exl3Source — in the node image, imported when used), torch = exl3_ref.py (bit-exact W' + fp32 Hadamards: the same
 weight up to the Hadamards' fp32 sum order, no exllamav3 needed), or a function (decoder(parts, k, n) → (in, out)): the
@@ -295,6 +297,19 @@ class PackModel(FWD.Model):
             for k in d["replaces"] + d["adds"]:
                 k = k[:-len(".weight")]
                 self.nv[k] = (S[k + ".weight"], S[k + ".weight_scale"], S[k + ".weight_scale_2"].float())
+        # the ablit sidecar (ablit.json in the folder: Blackfrost's DWM edits as rank-1 corrections, the engine's
+        # model/load.h R1): key → (q, z, c) fp32 on the device; its linear's output gets − c·q·(z·x) after the
+        # projection, each TP2 partial its own input half's (lin / _a8: the engine's order — the bf16 output, then the
+        # correction in fp32, rounded to bf16, then the all-reduce)
+        self.r1 = {}
+        rj = os.path.join(ck.dirs[0], "ablit.json")
+        if os.path.exists(rj):
+            from safetensors.torch import load_file
+            d = json.load(open(rj))
+            S = load_file(os.path.join(ck.dirs[0], d["file"]))
+            for k in d["keys"]:
+                self.r1[k] = (S[k + ".r1_q"].to(self.dev, F32), S[k + ".r1_z"].to(self.dev, F32),
+                              float(S[k + ".r1_c"].reshape(-1)[0]))
         if tp not in (1, 2):
             raise ValueError(f"tp {tp}")
         if act not in ("a16", "a8") or (act == "a8" and (not fitq or tp != 2)):
@@ -321,6 +336,13 @@ class PackModel(FWD.Model):
         return self.dec(ot, k, n).to(self.dev).t()
 
     def _lin(self, names):
+        L_ = self._lin0(names)
+        if names[0] in self.r1:
+            assert len(names) == 1, names
+            L_.r1 = self.r1[names[0]]
+        return L_
+
+    def _lin0(self, names):
         nv = [n in self.nv for n in names]
         if any(nv):                                                # (the drafter sidecar's NVFP4: a kept MTP layer)
             assert all(nv), f"{names}: NVFP4 and other parts in one linear"
@@ -413,16 +435,30 @@ class PackModel(FWD.Model):
         return out
 
     # ---- TP2 rounding -----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _r1(y, x, r1, k0=0, k1=None):
+        """(the ablit sidecar) bf16 y [t, n] − c·q·(z[k0:k1]·x) → bf16: the bf16 input x's fp32 dot with z, then the
+        correction on y's fp32 value, one bf16 rounding (the engine's glue r1_apply)"""
+        if r1 is None:
+            return y
+        q, z, c = r1
+        s = x.float() @ z[k0:k1]
+        return FWD.bf(y.float() - (c * s)[:, None] * q)
+
     def _a8(self, xc, L_):
         """(--act a8) a FITQ linear on a token chunk → bf16: its members' outputs side by side; row-parallel (TP2) each
-        rank's input half its own partial (A8 blocks never cross it), each rounded to bf16, then the bf16 all-reduce"""
+        rank's input half its own partial (A8 blocks never cross it), each rounded to bf16, then the bf16 all-reduce
+        (the ablit sidecar's rank-1 correction on each partial / the replicated output: _r1)"""
         outs = []
+        r1 = getattr(L_, "r1", None)
         for m in L_.fq:
             if getattr(L_, "rp", False) and (m.K // 2) % m.bi == 0:  # (a tiny test pack's half under a block: whole)
                 h = m.K // 2
-                outs.append(FWD.bf(FWD.bf(m(xc[:, :h], 0, h)).float() + FWD.bf(m(xc[:, h:], h, m.K)).float()))
+                p0 = self._r1(FWD.bf(m(xc[:, :h], 0, h)), xc[:, :h], r1, 0, h)
+                p1 = self._r1(FWD.bf(m(xc[:, h:], h, m.K)), xc[:, h:], r1, h, m.K)
+                outs.append(FWD.bf(p0.float() + p1.float()))
             else:
-                outs.append(FWD.bf(m(xc)))
+                outs.append(self._r1(FWD.bf(m(xc)), xc, r1))
         return torch.cat(outs, -1)
 
     def _lin_c(self, xc, L_):
@@ -433,14 +469,20 @@ class PackModel(FWD.Model):
     def lin(self, x, L_):
         if isinstance(L_, FitqLin):
             return self.tokmap(lambda xc: self._a8(xc, L_), x)
+        r1 = getattr(L_, "r1", None)
         if not getattr(L_, "rp", False):
-            return super().lin(x, L_)
+            if r1 is None:
+                return super().lin(x, L_)
+            wT = L_.wT()
+            return self.tokmap(lambda xc: self._r1(FWD.bf(xc.float() @ wT), xc, r1), x)
         wT = L_.wT()
         h = wT.shape[0] // 2
 
         def f(xc):
             xf = xc.float()
-            return FWD.bf(FWD.bf(xf[:, :h] @ wT[:h]).float() + FWD.bf(xf[:, h:] @ wT[h:]).float())
+            p0 = self._r1(FWD.bf(xf[:, :h] @ wT[:h]), xc[:, :h], r1, 0, h)
+            p1 = self._r1(FWD.bf(xf[:, h:] @ wT[h:]), xc[:, h:], r1, h, None)
+            return FWD.bf(p0.float() + p1.float())
         return self.tokmap(f, x)
 
     def rank0_hidden(self, n, b=128):

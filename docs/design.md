@@ -23,6 +23,7 @@ the encoded matrices run on the pack's values, every other tensor as the checkpo
 | DSA KV, index keys | — | FP8, the model's own cache formats: a 528-byte [K \| V] row and a 132-byte key a token and layer |
 | vision tower (Pixtral-style, 30 layers × 2048) | BF16 | `kernels/vision` with the common vit attention at head dim 128, bf16 linears |
 | MTP drafter | BF16 linears, MXFP4 experts (as the checkpoint) | the drafter sidecar (`tools/drafter_nvfp4.py`): its ten linears and `output_draft` (a copy of the checkpoint's head) NVFP4 on bf16 activations, the experts MXFP4 as stored; drafts only, the target checks every token |
+| ablit sidecar (optional) | Blackfrost's NemoChonk-Flash-422B-A24B-Derisked: 80 BF16 matrices W′ = W − c·q·zᵀ (GDP / DSA `wo`, latent up, shared `w2`, blocks 18–49) | `model-ablit-r1.safetensors` + `ablit.json` (`tools/ablit_sidecar.py`: the rank-1 terms of W′ − W, FP64 → fp32 q, z, c): after each of the 80 linears y −= c·q·(z·x) on the bf16 input (`kernels/glue` r1_apply, one CTA a row, fixed sum order; a row-parallel linear's partial gets its own input half's share before the all-reduce); the pack untouched, the drafter's layer not edited |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step. Decode, verify rows, copy rounds and cache reuse therefore give the same bits for the
@@ -43,8 +44,11 @@ last bits; they are held to the reference gate instead (below).
   FITQ cut is the same linear's part; the pack's narrower experts in four layers split at a 128-block): the latent partial and the shared partial share one all-reduce (P4670).
 - **Dense FFN** (4): w1 by rows, w2 by input columns, one all-reduce. **Embedding and head**: vocabulary halves; a
   rank's tokens outside its half are 0 rows, so the embedding's all-reduce gives the exact rows.
-- **Vision tower**: rank 0 only. Rank 1 writes zero rows at the image positions, and the embedding's all-reduce adds
-  them — no collective inside the tower.
+- **Vision tower**: every layer split by columns — 8 heads a rank, half of `wo`'s, `w1`/`w3`'s and `w2`'s outputs;
+  row all-gathers (copies) join the halves before `wo`, the residual adds and `w2`, in 2048-row chunks under the next
+  chunk's work. Every value is the one-GPU tower's (same chains), at half its FLOPs a rank; each rank holds 1.5–1.6
+  GiB of it. Rank 1 runs the merger and the adapter; rank 0 writes zero rows at the image positions, and the
+  embedding's all-reduce adds rank 1's.
 - **MTP**: `mtp_linear` as the fork splits it (rank 0 the embedding half of its input, rank 1 the hidden half); its
   DSA, indexer, router and latent replicated, its experts as the trunk's.
 - Every all-reduce sums the ranks' partials in rank order.
@@ -83,7 +87,7 @@ and rounded once in the write.
   there; off and high share all but the last two tokens.
 - **Images**: `mistral_common`'s preprocessing ported (`server/media.py`, `cv2.resize` INTER_AREA written again in numpy:
   the same pixels bit for bit), 28-pixel tokens, `[IMG_BREAK]` a row, `[IMG_END]` last; in user messages and tool
-  results. The tower runs on rank 0 before the prompt chunk that holds the image.
+  results. The tower runs on both ranks before the prompt chunk that holds the image.
 - **Model hooks** (`server/model.py`): what the server needs from the model (the world, limits, the memory estimate,
   the drafter, the verify rows and the round-cost table) — the rest of the server is model-independent.
 

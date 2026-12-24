@@ -1,5 +1,5 @@
 // glue.cu — contract: glue.h (the lookup as GLM-5.3-Flash's kernels/glue embed_half; relu2c as common
-// kernels/gemm/gemm_fmt.cuh relu2c).
+// kernels/gemm/gemm_fmt.cuh relu2c; r1_apply: the ablit sidecar's rank-1 correction, a CTA a row).
 #include "kernels/glue/glue.h"
 
 #include <cuda_bf16.h>
@@ -51,6 +51,47 @@ __global__ void __launch_bounds__(256) k_relu2c(const bf16* x, long ldx, bf16* y
   }
 }
 
+// r1_apply: a CTA a row — the dot of the row's x with z (8 values a thread a step), the CTA's sum, then y's columns
+__global__ void __launch_bounds__(256) k_r1(const bf16* __restrict__ x, long ldx, int k8, const float* __restrict__ z,
+                                            const float* __restrict__ q, float c, bf16* __restrict__ y, long ldy,
+                                            int n8) {
+  const uint4* xr = reinterpret_cast<const uint4*>(x + size_t(blockIdx.x) * ldx);
+  const float4* z4 = reinterpret_cast<const float4*>(z);
+  float acc = 0.f;
+  for (int v = threadIdx.x; v < k8; v += blockDim.x) {
+    uint4 u = xr[v];
+    const float4 a = z4[2 * v], b = z4[2 * v + 1];
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+    const float2 x0 = __bfloat1622float2(p[0]), x1 = __bfloat1622float2(p[1]), x2 = __bfloat1622float2(p[2]),
+                 x3 = __bfloat1622float2(p[3]);
+    acc = fmaf(x0.x, a.x, acc), acc = fmaf(x0.y, a.y, acc), acc = fmaf(x1.x, a.z, acc), acc = fmaf(x1.y, a.w, acc);
+    acc = fmaf(x2.x, b.x, acc), acc = fmaf(x2.y, b.y, acc), acc = fmaf(x3.x, b.z, acc), acc = fmaf(x3.y, b.w, acc);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  __shared__ float ws[8];
+  if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  float sum = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; w++) sum += ws[w];
+  const float t = -c * sum;
+  uint4* yr = reinterpret_cast<uint4*>(y + size_t(blockIdx.x) * ldy);
+  const float4* q4 = reinterpret_cast<const float4*>(q);
+  for (int v = threadIdx.x; v < n8; v += blockDim.x) {
+    uint4 u = yr[v];
+    const float4 a = q4[2 * v], b = q4[2 * v + 1];
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&u);
+    const float qa[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const float2 f = __bfloat1622float2(p[i]);
+      p[i] = __floats2bfloat162_rn(fmaf(t, qa[2 * i], f.x), fmaf(t, qa[2 * i + 1], f.y));
+    }
+    yr[v] = u;
+  }
+}
+
 }  // namespace
 
 void embed_half(const bf16* table, int lo, int rows, int H, const int* ids, int M, bf16* e, cudaStream_t s) {
@@ -67,6 +108,15 @@ void relu2c(const bf16* x, long ldx, bf16* y, long ldy, int M, int n, cudaStream
   if (pdl_more(M))
     p380::launch(k_relu2c<true>, dim3(M), dim3(256), 0, s, x, ldx, y, ldy, n / 8, kRelu2C, float(1.0 / double(kRelu2C)));
   else k_relu2c<false><<<M, 256, 0, s>>>(x, ldx, y, ldy, n / 8, kRelu2C, float(1.0 / double(kRelu2C)));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void r1_apply(const bf16* x, long ldx, int k, const float* z, const float* q, float c, bf16* y, long ldy, int n, int M,
+              cudaStream_t s) {
+  if (M <= 0) return;
+  if (k % 8 || n % 8 || ldx % 8 || ldy % 8)
+    qlog::fail("glue", "r1_apply: k %d, n %d, ld %ld %ld (multiples of 8)", k, n, ldx, ldy);
+  k_r1<<<M, 256, 0, s>>>(x, ldx, k / 8, z, q, c, y, ldy, n / 8);
   CUDA_CHECK(cudaGetLastError());
 }
 

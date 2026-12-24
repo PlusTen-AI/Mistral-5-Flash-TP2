@@ -18,6 +18,17 @@ common vit attention's old path (head_dim 64) against another revision's vit.cu,
               batch   the small image encoded alone: its rows bitwise its rows in the two-image call (batch invariance;
                       also a second encode)
               hooks   the staging copy and put_rows bitwise
+  python3 engine/tests/test_vision.py split --model /models          the column split (12-24 m5fvis: model/vision.h —
+      each rank a column half of every layer, rank 1 the merger + adapter; tools/tensor_table.py vision_rule) on one
+      GPU: both ranks' parts loaded from a table placed for two ranks, each run in a thread of its own, their gathers
+      host-side copies, against the whole tower (the `rep` table) on the same images: the two-image call's output rows
+      and every stage tap bitwise, and the largest image (1540 × 1540) alone bitwise (no speed here: one GPU)
+  python3 engine/tests/test_vision.py prof --model /models [--arms "base;+vit_q128;+vit_turns"]   the whole tower's
+      stage profile on one GPU (Vision::set_prof: an event between stages), the 448×224 image (the server check's,
+      32 × 16 patches) and the 1540 × 1540 one (110 × 110) — per arm (patches set in the process on top of every
+      candidate off; each arm's output rows bitwise the first arm's) ms a stage (mean of 3 after one warm encode), the
+      wall ms an encode (median of 3), and each stage's floor (FLOPs at the measured bf16 MMA peak 103 TFLOPS, bytes at
+      237 GB/s — the larger) with the arm's multiple
   <model>: the checkpoint folder (Mistral format: the vision tensors in its consolidated-*.safetensors); the table:
   <work>/dev/vision/table.tsv (written here from the file headers, every vision tensor `rep`)."""
 import argparse
@@ -97,6 +108,111 @@ def table(model):
                            lin="-")
                 fo.write("\t".join(str(row[c]) for c in cols) + "\n")
     return d, path
+
+
+def split_table(model):
+    """the vision tensors placed as the served table places them (tools/tensor_table.py vision_rule, world 2)"""
+    d, path = table(model)
+    sys.path.insert(0, os.path.join(os.path.dirname(ROOT), "tools"))
+    import tensor_table as TT  # noqa: E402
+    TT.WORLD = 2
+    out = f"{WD}/table-split.tsv"
+    with open(path) as fi, open(out, "w") as fo:
+        cols = fi.readline().rstrip("\n").split("\t")
+        fo.write("\t".join(cols) + "\n")
+        for ln in fi:
+            r = dict(zip(cols, ln.rstrip("\n").split("\t")))
+            r["tp"] = TT.vision_rule(r["name"])[3:]
+            fo.write("\t".join(r[c] for c in cols) + "\n")
+    return d, out
+
+
+def check_split(a):
+    m = mod()
+    d, tbl = table(a.model)
+    m.init(d, tbl, 4096)
+    imgs = [R.normalize(R.synthetic(1540, 1540, 1)), R.normalize(R.synthetic(616, 420, 2))]
+    whole, _ = m.encode(imgs, True)  # (first: the one-thread forwards set the kernels' state up)
+    wt = dict(m.taps())
+    _, stbl = split_table(a.model)
+    parts = m.split_init(d, stbl, 4096)
+    print(f"[vision] split table: rank 0 split / adapter {parts[:2]} · rank 1 {parts[2:]}")
+    ok = parts == [2, 0, 2, 1]
+    sout, _, _ = m.split_encode(imgs, True)
+    st0, st1 = dict(m.split_taps(0)), dict(m.split_taps(1))
+    same = torch.equal(whole.view(torch.int16), sout.view(torch.int16))
+    diff = [k for k in wt if k not in st1 or not torch.equal(wt[k].view(torch.int16), st1[k].view(torch.int16))]
+    d0 = [k for k in st0 if not torch.equal(st0[k].view(torch.int16), wt[k].view(torch.int16))]
+    ok &= same and not diff and not d0 and set(st1) == set(wt)
+    print(f"[vision] two-image call: out {tuple(whole.shape)} whole {sha(whole)} · split {sha(sout)} · "
+          f"{'bitwise' if same else 'DIFFER'} · taps {len(wt)} whole / {len(st1)} rank 1 / {len(st0)} rank 0, differing "
+          f"{(diff + d0)[:5] or 'none'}")
+    o1, _ = m.timed_encode(imgs[:1])
+    o2, _, _ = m.split_encode(imgs[:1], False)
+    bb = torch.equal(o1.view(torch.int16), o2.view(torch.int16))
+    ok &= bb
+    print(f"[vision] 1540x1540 alone ({o1.shape[0]} output rows): split bitwise whole {bb}")
+    m.split_close()
+    m.close()
+    return ok
+
+
+PEAK, BW = 103e12, 237e9  # GB10 bf16 MMA peak (measured) · DRAM read (measured): the floor's rates
+
+
+def floors(P):
+    """ms floors of one image of P patches (L = P / 4 output rows) a stage of the whole tower (30 layers)"""
+    L, D, I, O, n = P // 4, 2048, 6144, 5632, 30
+    f = lambda flop, byt: max(flop / PEAK, byt / BW) * 1e3  # noqa: E731
+    return {"pack": f(0, P * 588 * 6), "patch": f(2 * P * D * 640, D * 640 * 2 + P * (640 + D) * 2),
+            "qkv": f(n * 2 * P * 3 * D * D, n * (3 * D * D * 2 + P * 4 * D * 2)), "rope": f(0, n * P * 2 * D * 2 * 2),
+            "attn": f(n * 4 * P * P * D, n * P * 4 * D * 2), "o": f(n * 2 * P * D * D, n * (D * D * 2 + P * 2 * D * 2)),
+            "rms": f(0, (2 * n + 1) * P * D * 2 * 4), "w13": f(n * 2 * P * 2 * I * D, n * (2 * I * D * 2 + P * (D + 2 * I) * 2)),
+            "swiglu": f(0, n * P * 3 * I * 2), "w2": f(n * 2 * P * D * I, n * (D * I * 2 + P * (I + D) * 2)),
+            "merge": f(0, L * 8 * D * 2), "merger": f(2 * L * D * 4 * D, 4 * D * D * 2 + L * 5 * D * 2),
+            "w_in": f(2 * L * O * D, O * D * 2 + L * (O + D) * 2), "gelu": f(0, L * O * 4),
+            "w_out": f(2 * L * O * O, O * O * 2 + L * 2 * O * 2)}
+
+
+def check_prof(a):
+    m = mod()
+    d, tbl = table(a.model)
+    m.init(d, tbl, 4096)
+    arms = [x.strip() for x in a.arms.split(";") if x.strip()]
+    cand = sorted({p.lstrip("+") for x in arms for p in x.split(",") if p.startswith("+")})
+    imgs = {"448x224": R.normalize(R.synthetic(448, 224, 3)), "1540x1540": R.normalize(R.synthetic(1540, 1540, 1))}
+    ok, ref, res = True, {}, {}
+    for arm in arms:
+        for c in cand:
+            m.set_patch(c, False)
+        for p in arm.split(","):
+            if p.startswith("+"):
+                m.set_patch(p[1:], True)
+        for k, im in imgs.items():
+            out, _ = m.encode([im], False)  # (also the warm encode)
+            same = torch.equal(out.view(torch.int16), ref[k].view(torch.int16)) if k in ref else True
+            ref.setdefault(k, out)
+            ok &= same
+            st, wall = m.prof_encode([im], 3)
+            res[(arm, k)] = (dict(st), wall, same)
+    for k in imgs:
+        P = imgs[k].shape[1] // 14 * (imgs[k].shape[2] // 14)
+        fl = floors(P)
+        print(f"[vision] prof {k} ({P} patches): stage | floor ms | " + " | ".join(f"{arm} ms (× floor)" for arm in arms))
+        stages = list(res[(arms[0], k)][0])
+        for sname in stages:
+            row = []
+            for arm in arms:
+                v = res[(arm, k)][0].get(sname, 0.0)
+                row.append(f"{v:8.2f}" + (f" (×{v / fl[sname]:.2f})" if fl.get(sname) else ""))
+            print(f"[vision]   {sname:7s} | {fl.get(sname, 0):8.2f} | " + " | ".join(row))
+        tf = sum(fl.values())
+        print(f"[vision]   {'sum':7s} | {tf:8.2f} | " + " | ".join(
+            f"{sum(res[(arm, k)][0].values()):8.2f} (×{sum(res[(arm, k)][0].values()) / tf:.2f})" for arm in arms))
+        print(f"[vision]   {'wall':7s} |          | " + " | ".join(
+            f"{res[(arm, k)][1]:8.2f} bits {'=' if res[(arm, k)][2] else 'DIFFER'}" for arm in arms))
+    m.close()
+    return ok
 
 
 def sha(t):
@@ -222,7 +338,8 @@ def check_tower(a):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["build", "check"])
+    ap.add_argument("what", choices=["build", "check", "split", "prof"])
+    ap.add_argument("--arms", default="base;+vit_q128;+vit_turns")
     ap.add_argument("--model", default="/models")
     ap.add_argument("--old", default="", help="a folder with another revision's kernels/vision/vit.{h,cu}")
     a = ap.parse_args()
@@ -233,6 +350,14 @@ if __name__ == "__main__":
             vit_mod("old", os.path.abspath(a.old))
         print("[vision] built")
         sys.exit(0)
+    if a.what == "prof":
+        ok = check_prof(a)
+        print(f"[vision] prof {'PASS' if ok else 'FAIL'} (bits)")
+        sys.exit(0 if ok else 1)
+    if a.what == "split":
+        ok = check_split(a)
+        print(f"[vision] split {'PASS' if ok else 'FAIL'}")
+        sys.exit(0 if ok else 1)
     ok = check_vit(a)
     ok &= check_tower(a)
     print(f"[vision] {'PASS' if ok else 'FAIL'}")

@@ -162,8 +162,10 @@ FITQ_ACT = ("a8", "a8_prefill")
 # (fq3p5 experts, fq5 trunk + fq6 head 4.93, natives, P4680 copies 0.20) and MemAvailable 115.62 → 20.84 GiB at 6000 rows a
 # step, 2 slots × 8192, KV 94 chunks (0.18 GiB) — the drop 94.78 = weights + the MTP layer as stored + the vision tower +
 # workspaces + warm-up graphs; less the slots' and pool's 0.33 and the 1,904 rows above 4096 at CHUNK_GIB → 93.5
-# (our EXL3 pack's was 65.01 / 77.95). Rank 1 holds no vision tower (3.16) and the uneven layers' extra block (+0.32)
-ENGINE_GIB = 93.5 + 0.125  # (+ the A8 prompt decode cache, fitqp round 2: model.cc fitq_dcache_init, 127 MiB at most)
+# (our EXL3 pack's was 65.01 / 77.95). Since 12-24 m5fvis the vision tower is split by columns (model/vision.h): rank 0
+# holds 1.53 GiB of it (was 3.16 + its 0.13 output / staging buffers) → − 1.76 (results/runs/2026-12-24-fitq/vision);
+# rank 1 1.64 + the 0.13 buffers and the uneven layers' extra block (+0.32) → rank 0's + 0.56
+ENGINE_GIB = 93.5 + 0.125 - 1.76  # (+ the A8 prompt decode cache, fitqp round 2: model.cc fitq_dcache_init, ≤ 127 MiB)
 CHUNK_GIB = 2.0      # per 4096 chunk rows above 4096: step buffers (≈ 1.8× Nano's rows: H 5632, the wider GDP / DSA rows)
                      # + MoE scratch — estimate
 # growing caches a token on one rank: 12 DSA layers + the MTP layer × (528 B KV row + 132 B indexer key), split by
@@ -202,13 +204,13 @@ CKPT_INDEX = "model.safetensors.index.json"
 # server side, tokenizer and tower): C–D 12-18 (results mem.md): the
 # rank difference of MemAvailable over its value at ready, at most 0.98 in mem's gate (a 1.05M-token prompt's tokenizing
 # high-water — rank 0's peak RSS 0.73 GiB over the moment before it — on top of the first images' and probes' 0.24),
-# 0.82 in fin's session; the rank 0 tower's own buffers are in the start's numbers already
+# 0.82 in fin's session; the tower's own buffers (rank 1's since the split) are in the start's numbers already
 RANK0_GIB = 1.0
 
 
 def engine_gib(chunk, rank=0):
-    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (rank 1 holds no vision tower)."""
-    return ENGINE_GIB - (2.84 if rank else 0.0) + max(0, chunk - 4096) * CHUNK_GIB / 4096  # (rank 1: −3.16 + 0.32)
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (rank 1: the tower's adapter + buffers)."""
+    return ENGINE_GIB + (0.56 if rank else 0.0) + max(0, chunk - 4096) * CHUNK_GIB / 4096  # (rank 1: +0.11 + 0.13 + 0.32)
 
 
 # MODEL: checks/server_check.py — the media the model reads ("image", "video"; () = text only) and the prompt rows of

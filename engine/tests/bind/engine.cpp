@@ -461,10 +461,11 @@ void warm_serving() {
 }
 
 // ---- vision (model/vision.h; server/media.py feed): the tower's rows into a prompt step's [IMG] rows -----------------
-// pixels float32 [3, H, W] on the cpu (the processor's normalized CHW image) → the tower's rows (rank 0; rank 1: none)
+// pixels float32 [3, H, W] on the cpu (the processor's normalized CHW image) → the tower's rows (split by layers: both
+// ranks run their part, the output on rank 1 — model/vision.h)
 void vision_encode(torch::Tensor pix) {
   Vision* v = g_e->vision();
-  if (!v) return;  // (the rank without the tower: its rows are zeros)
+  if (!v) return;  // (a rank without a part of the tower)
   TORCH_CHECK(pix.device().is_cpu() && pix.dtype() == torch::kFloat32 && pix.dim() == 3 && pix.size(0) == 3,
               "vision: pixels float32 [3, H, W] on the cpu");
   pix = pix.contiguous();
@@ -474,11 +475,12 @@ void vision_encode(torch::Tensor pix) {
   v->encode({im});
 }
 void vision_stage(int r0, int n, int d0) {  // out() rows [r0, r0 + n) → staging rows [d0, d0 + n)
-  if (Vision* v = g_e->vision()) v->stage(r0, n, d0);
-}
-void set_input_embeds(const std::vector<int>& rows) {
   Vision* v = g_e->vision();
-  g_e->set_input_embeds(rows, v ? v->staging() : nullptr);
+  if (v && v->has_out()) v->stage(r0, n, d0);
+}
+void set_input_embeds(const std::vector<int>& rows) {  // (the rank without the tower's output: zeros in those rows)
+  Vision* v = g_e->vision();
+  g_e->set_input_embeds(rows, v && v->has_out() ? v->staging() : nullptr);
 }
 
 // ---- tests --------------------------------------------------------------------------------------------------------

@@ -109,8 +109,8 @@ def contract(name, pattern):
         return {"out": OUT_L, "in": IN_L, "rep": REP_L}[rule][part], rule
     if name == "tok_embeddings.weight":
         return "d0", "-"
-    if name.startswith(TT.VISION):
-        return "own:0", "-"
+    if name.startswith(TT.VISION):  # (the column split: tensor_table.py vision_rule)
+        return TT.vision_rule(name)[3:], "-"
     if re.fullmatch(r"layers\.\d+\.attention\.(w_decay|w_beta|[qkv]_conv1d|o_norm)\.weight|"
                     r"layers\.\d+\.attention\.decay\.(A_log|dt_bias)", name):
         return "d0", "-"
@@ -239,7 +239,7 @@ def synth_real():
     cmp = {"experts": (GG["experts"][0], 36 * 512 * BM.expert_rank_bytes(3.0)),
            "head 6": (GG["head 6"][0], BM.head_rank(6, nb)), "draft head 4": (GG["draft head 4"][0], BM.head_rank(4, nb)),
            "MTP": (GG["MTP"][0], BM.mtp_trunk_rank(4, nb) + 512 * BM.expert_rank_bytes(4.0)),
-           "vision": (GG["vision"][0], nb["vision"]["rank0"]), "embed": (GG["embed"][0], nb["embed"]["rank0"])}
+           "vision": (GG["vision"][0] + GG["vision"][1], nb["vision"]["rank0"]), "embed": (GG["embed"][0], nb["embed"]["rank0"])}
     rel = {g: abs(x - y) / y for g, (x, y) in cmp.items()}
     assert all(v < 2e-3 for v in rel.values()), rel
     tw = sum(math.prod(r["dims"][:2]) * 256 for r in rows if r["name"].endswith(".trellis") and r["block"] in

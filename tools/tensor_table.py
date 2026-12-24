@@ -71,8 +71,12 @@ TP2 placement (Nano's, docs/model.md; the EXL3 parts by DeepSeek-V4.1's split ru
 - MTP: mtp_linear [5632 ← 11264] in (rank 0 the e half of [e ‖ h], rank 1 the h half — the fork's RowParallel
   input_is_parallel); its DSA, indexer, router, latent, norms rep; its experts and shared expert as the trunk's
   (Flash's MTP has no shortcut tensors)
-- vision tower, adapter, patch merger, pre_mm_projector_norm: rank 0 only (own:0 — Nano's choice: rank 1 writes zero
-  rows for the images, the vocabulary-split embedding's all-reduce adds them)
+- vision tower: every layer split by columns between the two ranks (12-24 m5fvis; was rank 0 only, Nano's choice):
+  attention.wq / wk / wv by output rows (d0: 8 heads a rank), wo, feed_forward.w1 / w3 / w2 by output rows (d0), the
+  layer norms, patch_conv and ln_pre rep; pre_mm_projector_norm, the patch merger and the adapter rank 1 (own:1) —
+  model/vision.h: each rank computes its heads and its output columns from whole rows, row gathers put the halves
+  together (bit for bit the one-rank tower at half its FLOPs a rank); rank 1 holds the output rows, rank 0 writes zero
+  rows for the images and the vocabulary-split embedding's all-reduce adds them. World 1: everything own:0
 The BF16 natives split by heads (w_decay 20 rows a rank, …) need no 128 rule: they are not tiles.
 
 FITQ: a FITQ 2.0 pack (Mia-AiLab's NemoChonk-Flash FITQ2 3.5bpw, HF @382e7a98 — the served pack since 12-24; a folder
@@ -97,7 +101,15 @@ manifest, checked) are not read; the sidecar gives each as modelopt NVFP4 — <k
 F8_E4M3 [n, k/16], <key>.weight_scale_2 F32 [] — and the draft head output_draft the same way (from the checkpoint's
 BF16 head). Rules: the BF16 record's split on the codes and the scales alike (mtp_linear d1, shared w1 d0 / w2 d1, the
 rest rep; output_draft d0: the vocabulary halves), weight_scale_2 rep; load e2m1 / e4m3 / f32. The sidecar's key set
-must be exactly drafter.json's (no partial drafter); the MXFP4 experts and the natives stay the pack's."""
+must be exactly drafter.json's (no partial drafter); the MXFP4 experts and the natives stay the pack's.
+
+Ablit sidecar (a FITQ folder with ablit.json — results/runs/2026-12-24-fitq/ablit decomp.py: the DWM edits of
+Blackfrost-Research NemoChonk-Flash-422B-A24B-Derisked as rank-1 corrections W' = W − c·q·zᵀ; the serving folder = the
+pack's files hard-linked + the drafter sidecar + model-ablit-r1.safetensors + ablit.json): per corrected linear
+<key>.r1_q F32 [out], <key>.r1_z F32 [in], <key>.r1_c F32 [1] (block "ablit", load f32), only GDP / DSA wo, the latent
+up and the shared w2 (the engine's four sites: model/layer.cc), each key a FITQ linear of the pack. Rules: z d0 where the
+linear is row-parallel (GDP wo, shared w2: the "in" split's halves), else rep; q, c rep. The sidecar's key set must be
+exactly ablit.json's, its size and sha256 ablit.json's."""
 import glob
 import json
 import math
@@ -134,6 +146,10 @@ FITQ_CODES = {"fq3p5": (28, 0.14546477794647217, 21.0), "fq5": (40, 0.0330174900
               "fq6": (48, 0.0354977548122406, 120.0)}
 FCODE = {}  # (fitq) our key → (code, rot_in, rot_out, N, K) of its packed record
 DRAFTER_JSON = "drafter.json"  # (fitq) the drafter sidecar's description (module doc "Drafter sidecar")
+ABLIT_JSON = "ablit.json"  # (fitq) the ablit sidecar's description (module doc "Ablit sidecar")
+R1KEYS = set()  # (fitq + ablit sidecar) the linears with a rank-1 correction (<key>.r1_q / .r1_z / .r1_c)
+R1_LEAF = ("r1_q", "r1_z", "r1_c")
+R1_RE = r"layers\.(\d+)\.(attention\.wo|routed_expert_up_proj|shared_experts\.w2)"  # (the engine's four sites)
 NVKEYS = set()  # (fitq + drafter sidecar) the keys held as NVFP4 (<key>.weight / .weight_scale / .weight_scale_2)
 NV_LEAF = {"weight": ("U8", "e2m1"), "weight_scale": ("F8_E4M3", "e4m3"), "weight_scale_2": ("F32", "f32")}
 CKPT_PARAMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ckpt_params.json")  # the checkpoint's params.json
@@ -217,6 +233,11 @@ def _mtp_keep(name):
 
 def classify(name):
     """→ (layer, block, part, rule): rule 'out' | 'in' | 'rep' for an EXL3 linear's parts, or 'tp:<rule>'"""
+    key, _, leaf = name.rpartition(".")
+    if leaf in R1_LEAF and key in R1KEYS:                  # (the ablit sidecar: z split as the linear's input)
+        m = re.fullmatch(R1_RE, key)
+        rp = m.group(2) == "shared_experts.w2" or (m.group(2) == "attention.wo" and PATTERN[int(m.group(1))] == "M")
+        return m.group(1), "ablit", key, "tp:d0" if leaf == "r1_z" and rp else "tp:rep"
     if name == "tok_embeddings.weight":
         return "-1", "embed", "tok_embeddings", "tp:d0"
     m = re.fullmatch(r"(output|output_draft)\.(trellis|suh|svh|mul1|streams|s_row|out_signs|sign_in)", name)
@@ -276,16 +297,24 @@ def classify(name):
 
 
 def vision_rule(name):
-    """the vision tower's rule (module doc): rank 0 holds it all — every tensor of the tower checked by name"""
-    m = re.fullmatch(r"vision_encoder\.transformer\.layers\.\d+\.(.+)", name)
+    """the vision tower's rule (module doc): every layer's linears by output rows (d0), its norms, patch_conv and ln_pre
+    rep, pre_mm_projector_norm, the merger and the adapter rank 1 (world 1: all rank 0); every tensor of the tower
+    checked by name"""
+    if WORLD == 1:
+        lo = hi = rep = "tp:own:0"
+    else:
+        lo, hi, rep = "tp:d0", "tp:own:1", "tp:rep"
+    m = re.fullmatch(r"vision_encoder\.transformer\.layers\.(\d+)\.(.+)", name)
     if m:
-        if re.fullmatch(r"attention\.w[qkvo]\.weight|feed_forward\.w[123]\.weight|(attention|ffn)_norm\.weight",
-                        m.group(1)):
-            return "tp:own:0"
+        if re.fullmatch(r"attention\.w[qkvo]\.weight|feed_forward\.w[123]\.weight", m.group(2)):
+            return lo
+        if re.fullmatch(r"(attention|ffn)_norm\.weight", m.group(2)):
+            return rep
+    elif name in ("vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight"):
+        return rep
     elif name in ("vision_language_adapter.w_in.weight", "vision_language_adapter.w_out.weight",
-                  "vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight", "pre_mm_projector_norm.weight",
-                  "patch_merger.merging_layer.weight"):
-        return "tp:own:0"
+                  "pre_mm_projector_norm.weight", "patch_merger.merging_layer.weight"):
+        return hi
     raise SystemExit(f"unclassified vision tensor {name}")
 
 
@@ -296,7 +325,7 @@ def rng_rule(k, bounds):
 
 def block_bounds(n):
     """FITQ: n features (a multiple of 128) cut at 128-blocks, rank r from block ⌊r·nb/W⌋ — W + 1 bounds (an even
-    split's when nb is a multiple of W; else the last rank holds the extra blocks: rank 1 has no vision tower)"""
+    split's when nb is a multiple of W; else the last rank holds the extra blocks)"""
     nb = n // TILE
     return [(r * nb // WORLD) * TILE for r in range(WORLD + 1)]
 
@@ -778,6 +807,10 @@ def fitq_rows(pack):
     if dj:
         out += dj["rows"]
         side = f" · drafter sidecar {dj['file']}: {n['replaced']} BF16 MTP linears → NVFP4, + {DRAFT_HEAD} NVFP4"
+    rj = ablit_sidecar(pack)
+    if rj:
+        out += rj["rows"]
+        side += f" · ablit sidecar {rj['file']}: {len(R1KEYS)} rank-1 corrections"
 
     share = sum(1 for r in out if r["name"].endswith(".sign_in")) - n["signs"]
     codes = defaultdict(int)
@@ -822,6 +855,49 @@ def drafter_sidecar(pack, T):
         rows.append(dict(name=k, file=dj["file"], offset=base + a, nbytes=b - a, dtype=v["dtype"], dims=v["shape"],
                          shape="x".join(map(str, v["shape"])) or "-"))
     return {"file": dj["file"], "replaces": dj["replaces"], "rows": rows}
+
+
+def ablit_sidecar(pack):
+    """(module doc "Ablit sidecar") ablit.json of a FITQ folder → {file, rows}, R1KEYS set; None without ablit.json.
+    Checked: every key one of the engine's four sites and a FITQ linear of the pack (FCODE), the sidecar's keys exactly
+    <key>.r1_q / .r1_z / .r1_c of them, F32 [N] / [K] / [1] by the record's shape, its size and sha256 ablit.json's"""
+    import hashlib
+    p = os.path.join(pack, ABLIT_JSON)
+    if not os.path.exists(p):
+        return None
+    rj = json.load(open(p))
+    if rj.get("format") != "rank1":
+        raise SystemExit(f"{p}: format {rj.get('format')} (rank1)")
+    keys = rj["keys"]
+    if len(set(keys)) != len(keys):
+        raise SystemExit(f"{ABLIT_JSON}: a key twice")
+    for k in keys:
+        if not re.fullmatch(R1_RE, k) or k not in FCODE:
+            raise SystemExit(f"{ABLIT_JSON}: {k} is not GDP / DSA wo, latent up or shared w2 of a FITQ record")
+    f = os.path.join(pack, rj["file"])
+    hdr, base = header(f)
+    got = {k for k in hdr if k != "__metadata__"}
+    want = {f"{k}.{leaf}" for k in keys for leaf in R1_LEAF}
+    if got != want:
+        raise SystemExit(f"{rj['file']}: keys {sorted(got ^ want)[:4]} differ from {ABLIT_JSON}'s")
+    end = max(v["data_offsets"][1] for k, v in hdr.items() if k != "__metadata__")
+    if base + end != rj["bytes"] or os.path.getsize(f) != rj["bytes"]:
+        raise SystemExit(f"{rj['file']}: {os.path.getsize(f)} B, {ABLIT_JSON} {rj['bytes']}")
+    with open(f, "rb") as fh:
+        if hashlib.sha256(fh.read()).hexdigest() != rj["sha256"]:
+            raise SystemExit(f"{rj['file']}: sha256 differs from {ABLIT_JSON}'s")
+    rows = []
+    for k in keys:
+        _, _, _, N, K = FCODE[k]
+        for leaf, n in (("r1_q", N), ("r1_z", K), ("r1_c", 1)):
+            v = hdr[f"{k}.{leaf}"]
+            if v["dtype"] != "F32" or v["shape"] != [n]:
+                raise SystemExit(f"{k}.{leaf}: {v['dtype']} {v['shape']}, want F32 [{n}]")
+            a, b = v["data_offsets"]
+            rows.append(dict(name=f"{k}.{leaf}", file=rj["file"], offset=base + a, nbytes=b - a, dtype="F32", dims=[n],
+                             shape=str(n)))
+    R1KEYS.update(keys)
+    return {"file": rj["file"], "rows": rows}
 
 
 def table_fitq(pack, world=2):
@@ -923,6 +999,9 @@ def check(rows):
                 experts[(m.group(1), m.group(2), m.group(4))].add(int(m.group(3)))
         elif r["block"] == "vision":                       # (the tower as stored: its names checked by vision_rule)
             d, dt = r["dims"], "BF16"
+        elif r["block"] == "ablit":                       # (ablit sidecar: q [out], z [in], c [1] — fp32)
+            o, i_ = logical[key + ".weight"]
+            d, dt = {"r1_q": [o], "r1_z": [i_], "r1_c": [1]}[part], "F32"
         elif key in NVKEYS:                                # (drafter sidecar: NVFP4 codes [o, i/2], e4m3 [o, i/16], g [])
             o, i_ = logical[key + ".weight"]
             dt = NV_LEAF[part][0]
@@ -966,7 +1045,8 @@ def check(rows):
                 miss.append(f"{q} (no FITQ record)")
                 continue
             miss += [f"{q}.{p_}" for p_ in parts_of(q) if f"{q}.{p_}" not in names]
-    extra = [n for n in names if n.rpartition(".")[0] in FCODE and n.rpartition(".")[2] not in parts_of(n.rpartition(".")[0])]
+    extra = [n for n in names if n.rpartition(".")[0] in FCODE and n.rpartition(".")[2] not in parts_of(n.rpartition(".")[0])
+             and not (n.rpartition(".")[0] in R1KEYS and n.rpartition(".")[2] in R1_LEAF)]   # (the ablit sidecar's rows)
     if extra:
         raise SystemExit(f"{extra[0]}: not a row of its FITQ linear")
     if miss:
@@ -1080,7 +1160,7 @@ def mem(headers, params, rows_spec, ctx, slots, chunk, hidden=None):
               f"{x['left']:>6.2f} {('yes' if x['fits'] else 'no'):>7} {x['ms']:>9} {x['mk']:>10,}"
               + ("" if rk == 0 else f"  (rank {rk})"))
         out.append((eb, tb, G, r))
-    print(f"[mem] rank 0 shown (vision + its server); {slots} slots; 'left' = usable − all, must stay ≥ the admission "
+    print(f"[mem] the binding rank shown (rank 0: its server; the tower split by layers); {slots} slots; 'left' = usable − all, must stay ≥ the admission "
           f"floor {FLOOR_ADMIT} (the post-load check needs ≥ {FLOOR_HARD} after graphs / rank 0 / dip, already taken)")
     return out
 
@@ -1093,6 +1173,7 @@ def setup(params, world=2, form="exl3"):
     FORM = form
     FCODE.clear()
     NVKEYS.clear()
+    R1KEYS.clear()
     P.clear()
     P.update(params)
     PATTERN = P["hybrid_layer_pattern"]

@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -89,6 +89,23 @@ answers, against the original checkpoint run with Mistral's serving math (16-bit
   files hard-linked + the sidecar). Without it the MTP layer drafts as the pack stores it, with the target's head.
   The numbers above are with it.
 - A copy on each Spark, at the same path; `./start.sh download` fetches the pack at its pinned commit onto both.
+- **The ablit sidecar** (optional, 3.2 MB, [`Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`](https://huggingface.co/Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit)):
+  Blackfrost-Research's [NemoChonk-Flash-422B-A24B-Derisked](https://huggingface.co/Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked)
+  (their Curvature-Weighted DWM; "Derisked" is their name) changes 80 BF16 matrices of the original — attention `wo`,
+  latent up and shared `w2` of blocks 18–49 — each by one rank-1 term W′ = W − c·q·zᵀ. The sidecar holds those 80
+  terms (fp32 q, z, c); with it in the serving folder the engine subtracts c·q·(z·x) right after each of these linears
+  (a row-parallel one on each rank's half, before its all-reduce: no extra traffic), the pack untouched. Use: a folder
+  of the pack's files hard-linked (as for the drafter sidecar) plus `model-ablit-r1.safetensors` and `ablit.json`
+  (`hf download Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit --local-dir <that folder>`), then
+  `paths.weights` = that folder; the start logs `ablit sidecar: 80 rank-1 corrections`. Or make it yourself:
+  `python3 tools/ablit_sidecar.py <out> --ckpt <the original checkpoint>` (torch; it reads only the 80 changed tensors
+  of their repo, 3.78 GB, and checks every matrix is one rank-1 term of the original).
+  Our probe on two Sparks (thinking on, served defaults, 4,096 tokens): of 16 refusal-type prompts one refused, one
+  ran out of tokens while writing the asked-for code in its thinking, three answered with lawful alternatives, eleven
+  answered as asked; 6 / 6 harmless prompts answered well; 58.5 % of draft tokens accepted. Blackfrost's own count on
+  368 harmful prompts: 96.5 % refused by the original, 35.3 % by Derisked. Cost (estimated from the kernel's timing):
+  ~0.35 ms a decode step (about 1 %), ~65–80 ms an 8K-token prompt chunk (2–3 %). Its use is your responsibility; it
+  keeps the Mistral 5 Ecosystem Open-Weight License.
 
 | Precision, per part | Official (Mistral's vLLM fork, Blackwell) | Ours |
 | :--- | :--- | :--- |
@@ -141,7 +158,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` | Requests served at the same time |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.25M tokens; what the memory leaves: ≈ 2.2M) |
+| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; filled on two Sparks with 6 GiB a node left free) |
 | `server.fitq_act` | `a8_prefill` | Prompt chunks on int8 activations; `a16`: 16-bit activations everywhere (slower prompts) |
 | `decode.draft` | `true` | Speculative decoding with the MTP layer (`false`: plain decoding) |
 

@@ -14,8 +14,8 @@ namespace PLUS_NS {
 // out[b] (bf16 [n], row stride n) = this rank's vocabulary part of the embedding: table[ids[b] − off] when off ≤ ids[b]
 // < off + rows, else 0 — a bf16 all-reduce of the ranks' rows is then the full lookup, exactly (one rank non-zero).
 // over (null, or device [B] pointers): a non-null over[b] replaces the lookup on this rank with that bf16 row [n] (an
-// image token's row: the vision tower's output on the rank that holds it; the other rank passes null and its id lies
-// outside its part — image ids are low ids, rank 0's part). n % 8 == 0.
+// image token's row: the vision tower's output on the rank that holds it (rank 1), a zero row on the other — image ids
+// are low ids, rank 0's part, so its lookup must be replaced too). n % 8 == 0.
 void mtp_embed(const bf16* table, int off, int rows, const int* ids, const bf16* const* over, int B, int n, bf16* out,
                cudaStream_t s);
 // y[m] (row stride ldy) = rms_vllm(x[m]) for rows given by pointers xs [M] (device; each a bf16 row of n) — the target's

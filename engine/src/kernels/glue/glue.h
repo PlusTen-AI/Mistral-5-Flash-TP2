@@ -1,7 +1,8 @@
 // glue.h — Mistral 5 Flash's small step kernels outside the families: the vocabulary-half embedding lookup (the step's
 // pre op: each rank looks up the ids in its half, the other half's rows 0, then a bf16 all-reduce — exact, x + 0 = x)
 // and the dense / shared FFN activation between its two EXL3 linears (Nano ran it as the MXFP8 GEMM's kEpiRelu2
-// epilogue; Flash's w1 is an EXL3 A16 linear with a plain bf16 output, so the activation is its own pass).
+// epilogue; Flash's w1 is an EXL3 A16 linear with a plain bf16 output, so the activation is its own pass); the ablit
+// sidecar's rank-1 correction after a trunk linear (r1_apply).
 #pragma once
 #include "core/common.h"
 
@@ -17,5 +18,14 @@ void embed_half(const bf16* table, int lo, int rows, int H, const int* ids, int 
 // expression of common kernels/gemm/gemm_fmt.cuh relu2c (Nano's kEpiRelu2) value for value. Per element: deterministic,
 // batch-invariant, graph-capturable. n, ldx, ldy multiples of 8, x / y 16-B aligned; y may be x (in place, ldy = ldx).
 void relu2c(const bf16* x, long ldx, bf16* y, long ldy, int M, int n, cudaStream_t s);
+
+// (the ablit sidecar's rank-1 correction, model/load.h R1) per row m < M: s = Σ_k z[k] · x[m][k] (fp32 products of
+// the bf16 input and the fp32 z, one fixed tree: thread t takes the 8-value groups t, t + 256, … ascending, then the
+// warp's xor butterfly, then the 8 warps' sums in order), then y[m][j] = bf16(fmaf(−(c · s), q[j], y[m][j])) on the n
+// columns. Per row: deterministic, batch-invariant, graph-capturable (c a kernel argument). k, n, ldx, ldy multiples
+// of 8; x, y, z, q 16-B aligned; x and y must not overlap. A row-parallel linear passes its rank's x columns and z
+// half: its partial gets that share, the all-reduce after it sums the two.
+void r1_apply(const bf16* x, long ldx, int k, const float* z, const float* q, float c, bf16* y, long ldy, int n, int M,
+              cudaStream_t s);
 
 }  // namespace PLUS_NS
