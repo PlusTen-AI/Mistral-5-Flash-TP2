@@ -69,6 +69,20 @@ constexpr bool kFitqMoePfA8 = true;  // (test_moe_fitq M 8192 rank 0: A8 16.0 vs
 size_t qlin_stream_bytes(const QLin& w);
 const void* qlin_stream(const QLin& w);
 
+// the ablit sidecar's rank-1 correction of one trunk linear (tools/tensor_table.py "Ablit sidecar": ablit.json +
+// model-ablit-r1.safetensors beside the pack's hard-linked files — Blackfrost's DWM edit W' = W − c·q·zᵀ of that
+// matrix, its rows <key>.r1_q F32 [out] · .r1_z F32 [in] · .r1_c F32 [1]): after the projection y −= c·q·(z·x) on the
+// bf16 input x (kernels/glue r1_apply). A row-parallel linear (GDP wo, shared w2) holds z's input half (tp d0: its
+// partial's own share — the all-reduce sums the two), a replicated one (DSA wo, latent up) the whole z. Off (q null)
+// when the folder has no sidecar: the base forward untouched.
+struct R1 {
+  const float* q = nullptr;  // device [n] fp32, then z [k] fp32 (one block: load.cc)
+  const float* z = nullptr;
+  float c = 0.f;
+  int k = 0, n = 0;
+  bool on() const { return q != nullptr; }
+};
+
 // one wide-residual connection's scalars (F/wide_residual.py): the stored logits (fp32, exact from BF16) — what
 // kernels/wres wres_step takes (WresRead::rho, WresWrite::omega / kappa: rho(), omega(), kappa()) — and the factors
 // made here in fp32 the fork's way (host reference values; the wres kernel makes its own): read f_s = bf16(1 / (1 +
@@ -90,6 +104,7 @@ struct GdpLin {
   QLin wq, wk, wv, wz;     // EXL3 / FITQ out halves → Y columns kGdpYq / kGdpYk / kGdpYv / kGdpYz
   Lin db;                  // bf16 [w_decay ‖ w_beta] [80][5632] → DB (gdp.h kGdpDB)
   QLin wo;                 // [1280 → 5632]: the rank's input columns (a partial)
+  R1 wo_r1;                // (ablit sidecar) wo's correction: z's 1280 columns of this rank
   GdpW core;               // kernels/gdp's block (conv taps, A, dt_bias, o_norm)
 };
 constexpr int kDsaQ = 8192;                   // 32 heads × 256 (q)
@@ -98,6 +113,7 @@ constexpr int kIqN = 1024, kIkwN = 136;       // indexer q [8][128]; [wk 128 ‖
 struct DsaW {
   QLin wq, wk, wv;        // → QKV columns 0 / 8192 / 8448 (every head, replicated)
   QLin wo;                // [8192 → 5632] (replicated: no all-reduce)
+  R1 wo_r1;               // (ablit sidecar) wo's correction (whole z)
   QLin iq;                // indexer wq_b [5632 → 1024] (EXL3 6 bits / FITQ fq6)
   Lin ikw;                // bf16 [wk 128 ‖ weights_proj 8]
   bf16 *iqn_w = nullptr, *iqn_b = nullptr, *ikn_w = nullptr, *ikn_b = nullptr;
@@ -109,6 +125,7 @@ struct MoeW {
   bf16* lnorm = nullptr;   // routed_expert_norm [1536]
   bf16* sc_norm = nullptr; // shortcut_moe_pre_norm [5632] (the trunk's; the MTP has none)
   QLin sh1, sh2;           // shared expert (w1: the rank's 3584 rows, w2: its 3584 columns)
+  R1 up_r1, sh2_r1;        // (ablit sidecar) latent up's (whole z) · shared w2's (z's 3584 columns of this rank)
   MoeExperts* ex = nullptr;  // the 512 routed experts (kernels/moe; null when LoadOpts::experts is false)
 };
 struct DenseW {
@@ -139,6 +156,9 @@ struct ModelW {
   size_t bytes = 0;               // device bytes this loader allocated
   std::vector<void*> dev;         // the EXL3 / FITQ parts' device blocks (free_model frees them)
 };
+
+// the linears the ablit sidecar corrects on this rank (load_model counts them: 0 without the sidecar)
+int r1_count(const ModelW& M);
 
 struct LoadOpts {
   bool experts = true;            // the routed experts (kernels/moe moe_upload; false: tests without them)

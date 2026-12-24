@@ -109,6 +109,28 @@ struct Loader {
     (L.fitq() ? nfitq : nexl3)++;
     return L;
   }
+  // (ablit sidecar) the rank-1 correction of `key` when the table has its rows (load.h R1): q [n], z [k] on this
+  // rank (the table's split: z d0 for a row-parallel linear), c — one device block [q ‖ z], freed with the parts
+  int nr1 = 0;
+  R1 r1(const std::string& key, int k, int n) {
+    R1 r;
+    if (!W.has(key + ".r1_q")) {
+      if (W.has(key + ".r1_z") || W.has(key + ".r1_c")) qlog::fail("load", "%s: a partial ablit record", key.c_str());
+      return r;
+    }
+    for (const char* p : {".r1_q", ".r1_z", ".r1_c"}) want_dt(key + p, "F32");
+    auto q = f32h(key + ".r1_q", n), z = f32h(key + ".r1_z", k), c = f32h(key + ".r1_c", 1);
+    std::vector<float> blk(q);
+    blk.insert(blk.end(), z.begin(), z.end());
+    float* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, blk.size() * 4));
+    CUDA_CHECK(cudaMemcpy(d, blk.data(), blk.size() * 4, cudaMemcpyHostToDevice));
+    devs.push_back(d);
+    bytes += blk.size() * 4;
+    r.q = d, r.z = d + n, r.c = c[0], r.k = k, r.n = n;
+    nr1++;
+    return r;
+  }
   // a wide-residual connection (load.h Conn): rd = a reader's prefix ("…reader."), wr = its writer's ("…writer.", or
   // "" for a reader alone)
   Conn conn(const std::string& rd, const std::string& wr) {
@@ -140,6 +162,7 @@ struct Loader {
     d.wk = x3(a + "wk", kH, 256);
     d.wv = x3(a + "wv", kH, 256);
     d.wo = x3(a + "wo", kDsaQ, kH);
+    d.wo_r1 = r1(a + "wo", kDsaQ, kH);
     const std::string i = a + "indexer.";
     d.iq = x3(i + "wq_b", kH, kIqN);
     d.ikw = lin({i + "wk.weight", i + "weights_proj.weight"}, true, PF12_IKW);
@@ -161,6 +184,7 @@ struct Loader {
     g.db = lin({a + "w_decay.weight", a + "w_beta.weight"}, true, PF12_DB);
     if (g.db.n != kGdpDB || g.db.k != kH) qlog::fail("load", "%s: [w_decay ‖ w_beta] %d × %d", a.c_str(), g.db.n, g.db.k);
     g.wo = x3(a + "wo", kGdpCore, kH);
+    g.wo_r1 = r1(a + "wo", kGdpCore, kH);
     g.core = gdp_upload(W, sub);
     bytes += size_t(kGdpQKV) * 4 * 2 + kGdpCore * 2 + 128;
     return g;
@@ -173,10 +197,12 @@ struct Loader {
     m.bias = f32(p + "router_biases", kExperts);
     m.down = x3(p + "routed_expert_down_proj", kH, kMoeLatent);
     m.up = x3(p + "routed_expert_up_proj", kMoeLatent, kH);
+    m.up_r1 = r1(p + "routed_expert_up_proj", kMoeLatent, kH);
     m.lnorm = bf(p + "routed_expert_norm.weight", kMoeLatent);
     if (shortcut) m.sc_norm = bf(p + "shortcut_moe_pre_norm.weight", kH);
     m.sh1 = x3(p + "shared_experts.w1", kH, kSharedHidden / 2);
     m.sh2 = x3(p + "shared_experts.w2", kSharedHidden / 2, kH);
+    m.sh2_r1 = r1(p + "shared_experts.w2", kSharedHidden / 2, kH);
     if (m.router.n != kExperts || m.router.k != kH)
       qlog::fail("load", "%s: router %d × %d", p.c_str(), m.router.n, m.router.k);
     if (experts) {
@@ -421,12 +447,21 @@ ModelW load_model(const Weights& W, const LoadOpts& o) {
   M.norm = ld.bf("norm.weight", kH);
   M.readout = ld.conn("wide_residual_readout.", "");
   M.bytes = ld.bytes;
+  if (ld.nr1) qlog::info("load", "rank%d · ablit sidecar: %d rank-1 corrections (y −= c·q·(z·x) after the linear)",
+                         W.rank(), ld.nr1);
   qlog::info("load", "rank%d · weights %.2f GiB on the device (%s trunk + head %.2f GiB, experts %s; P4680 12-bit copies "
              "%.3f GiB) · %.0f s", W.rank(), M.bytes / double(1 << 30),
              ld.nfitq && ld.nexl3 ? "EXL3 + FITQ" : ld.nfitq ? "FITQ 2.0" : "EXL3", ld.ebytes / double(1 << 30),
              o.experts ? "in" : "out", ld.b12 / double(1 << 30),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   return M;
+}
+
+int r1_count(const ModelW& M) {
+  int n = 0;
+  for (const BlockW& B : M.blocks)
+    n += B.g.wo_r1.on() + B.d.wo_r1.on() + B.m.up_r1.on() + B.m.sh2_r1.on();
+  return n;
 }
 
 void free_model(ModelW& M) {

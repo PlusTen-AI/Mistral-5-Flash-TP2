@@ -36,6 +36,9 @@ key if one was set.
 3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool.
 4. Optional: the drafter sidecar (README, Weights) — whether the folder already holds `drafter.json` and
    `model-drafter-nvfp4.safetensors` beside the pack. Without them the server still drafts (the pack's own MTP layer).
+5. Optional: the ablit sidecar (README, Weights) — only if the user asks for it: `model-ablit-r1.safetensors` and
+   `ablit.json` from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit` in a folder of the pack's files
+   hard-linked (its own folder: `paths.weights` then points there); the start logs `ablit sidecar: 80 rank-1 corrections`.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
 
@@ -126,10 +129,10 @@ tail -f start.log
 ```
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build and its copy to
-the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 8.8 GiB · ≈ 2.17M
-tokens …` and `[serve] … · 16 slots · KV pool 8.8 GiB · ≤ 1,048,576 tokens a request · chunk 8192 · …` (the pool is
-what each machine's memory leaves, at most 9 GiB ≈ 2.25M tokens; much less than 8.8 GiB: report what else uses the
-memory). If a rank stops, both go down and the line names the log folder
+the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 9.0 GiB · ≈ 2.23M
+tokens …` and `[serve] … · 16 slots · KV pool 9.0 GiB · ≤ 1,048,576 tokens a request · chunk 8192 · …` (the pool is
+what each machine's memory leaves after 6 GiB kept free, at most 9 GiB ≈ 2.25M tokens; much less than 9 GiB: report
+what else uses the memory). If a rank stops, both go down and the line names the log folder
 (`.work/results/serve/`); read the last lines there and report them.
 
 ## 6. Verify

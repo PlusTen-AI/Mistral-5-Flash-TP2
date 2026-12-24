@@ -43,7 +43,8 @@
 //   · h: its final-norm rows of the step that produced them (prefill chunk / verify), bf16 [rows][ldh]: every row of
 //     the step, not only the logit rows.
 //   · per sequence the new rows (MtpRows): slot, first position, count, first row in h (rows consecutive), the next
-//     tokens, and (rank 0) the image rows of next tokens that are image tokens. After a prefill chunk: feed() (caches
+//     tokens, and the image rows of next tokens that are image tokens (a step's rows: the all-reduced embedding rows on
+//     rank 0; a held row: the tower's staging row on rank 1, a zero row on rank 0). After a prefill chunk: feed() (caches
 //     only; the prompt's last row, whose next token is the first sampled one, is held — its hidden copied — until the
 //     sequence's first draft()). After a round (SpecTarget commit → draft): draft() with the kept rows of the verify
 //     (pos0 = p0, n = keep, row = the sequence's first verify row, next = the verified tokens after each kept row but

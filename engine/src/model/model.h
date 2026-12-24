@@ -186,9 +186,9 @@ class Engine {
   // the tokens after each sequence's last row of the next step (−1 / not given = not known yet: the drafter holds the
   // row) — consumed by step()
   std::vector<int> next_after;
-  // vision (model/vision.h): the tower on the rank that holds it (null on the other); set_input_embeds: the next
-  // step's rows whose input embedding is the given one (prompt rows: image tokens), emb device bf16 [rows][5632] on the
-  // tower's rank (the staging rows), null on the other (zeros: the all-reduce gives the rows exactly). The next step()
+  // vision (model/vision.h): this rank's part of the tower (split by layers: both ranks; null on a rank without one);
+  // set_input_embeds: the next step's rows whose input embedding is the given one (prompt rows: image tokens), emb
+  // device bf16 [rows][5632] on the rank with the tower's output (rank 1: the staging rows), null on the other (zeros: the all-reduce gives the rows exactly). The next step()
   // only (a prompt step: eager, no lanes, never the decode path's graph).
   Vision* vision() { return vis_.get(); }
   void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
@@ -303,6 +303,7 @@ class Engine {
   int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
   bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
   int* d_vrows_ = nullptr;  // vision: the given rows (device [max_rows]), their count, the embeddings
+  bf16* d_zrow_ = nullptr;  // vision: a zero row [kHidden] (mtp_before_step: the rank without the tower's output)
   int nv_ = 0;
   const bf16* vemb_ = nullptr;
   std::vector<int> vrows_;

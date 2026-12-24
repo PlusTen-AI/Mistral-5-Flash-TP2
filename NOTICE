@@ -7,6 +7,11 @@ Mistral 5 Ecosystem Open-Weight License (the checkpoint's LICENSE.md): no checkp
   repository; tekken.json is read from the served pack at run time (the checkpoint's file,
   mistralai/NemoChonk-Flash-422B-A24B-Preview @ 418b84aa; the same file as Mistral 5 Nano's).
 
+The optional ablit sidecar (tools/ablit_sidecar.py makes it; Hugging Face Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-
+  FITQ2-3.5bpw-ablit) is derived from Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked @ 8ab2dd94 (Blackfrost AI,
+  Curvature-Weighted DWM — their 80 BF16 edits as rank-1 terms), itself a derivative of the checkpoint: Mistral 5
+  Ecosystem Open-Weight License (Attribution notice: 2026 - Mistral). No file of theirs is copied into this repository.
+
 This product includes code ported from or written after:
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
     zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes

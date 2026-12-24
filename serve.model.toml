@@ -49,14 +49,18 @@ memory_idle_reclaim_s = 60
 checkpoint_inside = true
 # the pool costs 4,290 B a token on each node (DSA KV 528 B + index key 132 B × 12 layers + the MTP layer's, half the
 # positions a rank), so 9 GiB ≈ 2.25M tokens (the boss's floor: ≥ 2M); 16 slots' GDP states and 16-row records take
-# 73.6 MiB each a rank (1.15 GiB). memory_free_gib 5 (12-24, measured on C–D: 4,433 chunks · 8.7 GiB ≈ 2.14M tokens; the
-# common default 12 left the FITQ pack 1.6 GiB ≈ 0.40M — results/runs/2026-12-24-fitq/mem/result.md; a whole number: the
-# common default is an int, so 5.5 stops the start): rank 0 (the tower) holds 13.6 GiB for the pool after the warm-up on
-# C–D, so the pool is min(13.6 − 5, 9) ≈ 8.7 GiB there (A–B, MemTotal 1.56 GiB more: the cap 9); after it ≥ 4.86 GiB a
-# rank — less the step graphs to model.graph_cap (1.12), rank 0's HTTP process (1.0), a dip (0.5) = 2.24 ≥ the hard floor 2
+# 73.6 MiB each a rank (1.15 GiB). The vision tower split by columns over the ranks (12-24 m5fvis, model/vision.h: rank 0
+# 1.53 GiB of it, rank 1 1.64 + its 0.13 output / staging rows — was 3.29 on rank 0): after the warm-up C–D hold 14.19 /
+# 14.22 GiB (+ the init pool's 1.25) for the pool (was 12.52 / 16.06 — the pool follows the smaller), so the pool is the
+# cap 9 GiB ≈ 2.23M tokens (4,608 chunks; was 8.8 ≈ 2.17M) and MemAvailable at ready 6.13 / 6.31 GiB (was 4.69 / 8.39) —
+# results/runs/2026-12-24-fitq/vision/result.md. memory_free_gib 6 (a whole number: the common default is an int, 5.5
+# stops the start): at least 6 GiB a rank after the pool, ≈ 5 after serving's graphs (the boss's ~5 GiB on rank 0);
+# min(15.44 − 6, 9) = the cap on C–D (A–B: MemTotal 1.56 GiB more); a node short of memory gets a smaller pool, not
+# less room (2M tokens = 8.0 GiB needs 14.0 there). The start check after it: 6.29 − the step graphs to model.graph_cap
+# (1.03), rank 0's HTTP process (1.0), a dip (0.5) = 3.75 ≥ the hard floor 2 (was 2.20)
 slots = 16
 kv_pool_gib = 9
-memory_free_gib = 5
+memory_free_gib = 6
 
 [model]
 # The model's own section (server/model.py init_extra → the engine's cfg.extra).

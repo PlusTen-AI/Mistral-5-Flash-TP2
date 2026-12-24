@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.1 — 2026-12-24
+- vision: the tower split by columns over both nodes (8 heads and half of every layer's outputs a node, row gathers under the next chunk's work — the one-GPU tower's values bit for bit), 1.5–1.6 GiB of it a node; a 1540² image 2.97 → 2.59 s
+- memory: 6 GiB kept free a node (was 5; the 9 GiB pool ≈ 2.23M tokens on the test pair)
+- ablit sidecar (optional): Blackfrost-Research's NemoChonk-Flash-422B-A24B-Derisked (Curvature-Weighted DWM, 80 BF16 matrices of blocks 18–49) as 80 rank-1 corrections applied after the attention `wo`, latent up and shared `w2` linears (`model-ablit-r1.safetensors` + `ablit.json` beside the pack, Hugging Face `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`, or `tools/ablit_sidecar.py`); without the files nothing changes
+- image `m5f-plus:2903708b` (the same image as 1.0.0)
+
 ## 1.0.0 — 2026-12-24
 - engine: Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview` @ 418b84aa, 422B, 24B active) on two GB10, TP2, served from Mia-AiLab's FITQ2 3.5bpw pack (`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw` @ 382e7a98, 182.5 GB) — the whole model: 40 gated DeltaProduct and 12 sparse-attention (DSA) mixers, 36 latent MoE layers (512 routed experts, top 10, and a shared expert) and 4 dense FFNs over the wide residual, the MTP layer, the vision tower; built from the Mistral 5 Nano engine (the same family)
 - precision: every FITQ2 weight as the pack stores it (routed experts 3.5 bits, the other large linears 5 bits, the head and the indexer query 6 bits) — decode, draft and verify rows on 16-bit activations, prompt chunks on int8 activations (`server.fitq_act = "a8_prefill"`; `"a16"` keeps 16-bit activations there), fp32 sums; every tensor the pack leaves as the checkpoint stores it; router and logits fp32; DSA KV and index keys FP8, the model's own cache formats; numerics after Mistral's vLLM fork `Mistral5-NemoChonk-Preview` @ 16916ca8

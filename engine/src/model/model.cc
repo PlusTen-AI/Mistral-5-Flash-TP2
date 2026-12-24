@@ -189,6 +189,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
   d_vrows_ = dmalloc<int>(c_.max_rows);  // (vision: a prompt step's given rows)
+  d_zrow_ = dmalloc<bf16>(kHidden);        // (vision: the drafter's image-token row on the rank without the output)
+  CUDA_CHECK(cudaMemset(d_zrow_, 0, kHidden * 2));
   {
     std::vector<int> io(c_.max_rows);
     for (int i = 0; i < c_.max_rows; i++) io[i] = i;
@@ -216,15 +218,22 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     d_fn_ = dmalloc<int>(S);
   }
   alloc_buffers();
-  if (Vision::present(*w_)) {  // (rank 0: the table's own:0) its call buffers in the step's DSA activations, free
-                               // between steps
+  if (Vision::present(*w_)) {  // (the table's part: each rank a column half of every layer, rank 1 the adapter — vision.h)
+                               // its call buffers in the step's DSA activations, free between steps
     Bufs& b = *b_;
     Vision::Init vi;
     vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
+    // the column split's gathers: the transport's row all-gather (copies: exact)
+    vi.rank = c_.rank;
+    vi.gather = [this](const AgPiece* p, int np, int M) { comm_->all_gather_rows(p, np, M, s_); };
+    vi.gather_async = [this](const AgPiece* p, int np, int M) { return comm_->all_gather_rows_async(p, np, M, s_); };
+    vi.join = [this](int t) { comm_->join(t, s_); };
     vi.donors = {{b.PART2, size_t(MR) * 2 * kDsaHeads * kDsaDim * 4}, {b.CAND2, size_t(MR) * 2 * kDsaLd * sizeof(DsaCand)},
                  {b.PART, size_t(MR) * kDsaHeads * kDsaDim * 4}, {b.CAND, size_t(MR) * kDsaLd * sizeof(DsaCand)},
                  {b.IDX, size_t(MR) * kDsaLd * 4}};
     vis_ = std::make_unique<Vision>(vi);
+    if (vis_->split() == 2 && vis_->has_out() != (c_.rank == 1))
+      qlog::fail("vision", "rank %d: the column split's adapter belongs on rank 1", c_.rank);
   }
 #if M5F_MTP
   if (mtp_) mtp_->upload(*w_);
@@ -235,9 +244,12 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cache_->streams({s_});
   hist_.assign(c_.slots, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
+  const std::string vpart = !vis_ ? std::string("none here")
+                            : vis_->split() == 1 ? std::string("here")
+                                                 : std::string("column half") + (vis_->has_out() ? " + adapter" : "");
   qlog::ok("model", "rank %d ready · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit rows · "
            "KV pool %zu chunks · vision %s · MTP %s · MemAvailable %.2f → %.2f GiB", c_.rank, W_.bytes / double(1 << 30),
-           c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(), vis_ ? "here" : "rank 0",
+           c_.slots, c_.ctx, MR, c_.logit_rows, cache_->total_chunks(), vpart.c_str(),
            has_drafter() ? "on" : "off", mem0, mem_available_gib(false));
 }
 
@@ -259,7 +271,7 @@ Engine::~Engine() {
   if (msc_) moe_scratch_free(msc_);
   if (ecnt_) cudaFree(ecnt_);
   for (void* p : {(void*)hold_, dsa_ws_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
-                  (void*)d_fn_, (void*)d_vrows_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
+                  (void*)d_fn_, (void*)d_vrows_, (void*)d_zrow_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
     if (p) cudaFree(p);
   if (b_) {
     Bufs& b = *b_;
@@ -606,9 +618,12 @@ void Engine::mtp_before_step(const std::vector<int>& ids, const std::vector<int>
     if (hold_pos_[sl] < 0 || hold_pos_[sl] != pos[ss[b]] - 1) continue;
     MtpRows r;
     r.slot = sl, r.pos0 = int(hold_pos_[sl]), r.n = 1, r.row = sl, r.next = {ids[ss[b]]};
-    if (vemb_ && ids[ss[b]] == kImgTok)  // (an image token's next-row embedding: its staging row, rank 0)
+    // (an image token's next-row embedding: its staging row on the tower's output rank, a zero row on the other — the
+    // image ids lie in rank 0's vocabulary part, so its lookup must not add the [IMG] token's row; the drafter's
+    // embedding all-reduce then gives the tower's row exactly)
+    if (nv_ && ids[ss[b]] == kImgTok)
       for (size_t i = 0; i < vrows_.size(); i++)
-        if (vrows_[i] == ss[b]) r.e = {vemb_ + i * kHidden};
+        if (vrows_[i] == ss[b]) r.e = {vemb_ ? vemb_ + i * kHidden : d_zrow_};
     rws.push_back(r);
     hold_pos_[sl] = -1;
   }

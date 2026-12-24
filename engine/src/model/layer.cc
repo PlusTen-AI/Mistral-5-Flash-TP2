@@ -17,6 +17,9 @@
 // reduce-scatter (the same kernels per row: same bits). The wres boundaries write S on the own half only (S is read
 // by the boundaries alone) — the all-reduces of the mixer, the FFN and the experts before them become reduce-scatters,
 // the mixer / FFN reads after them gathers.
+// Ablit sidecar (model/load.h R1, when the serving folder has it): GDP wo, DSA wo, the shared w2 and the latent up of
+// the corrected blocks get y −= c·q·(z·x) inside the same op, after the linear (kernels/glue r1_apply; row-parallel:
+// each rank's input half's share on its partial before the all-reduce — no extra collective).
 // MoE (P4670 moe_join): the experts' latent partial is written beside the shared w2's partial (SF [rows][7168]) and both
 // are all-reduced in one call after the shared expert; the latent norm and up run after it (the table's order holds
 // for both: the base all-reduces the experts' RP on its own and the shared SF [rows][5632] after it).
@@ -83,6 +86,10 @@ void Engine::build_program() {
   // an EXL3 call of this step (its kind: the step's flag, never M; one workspace a stream id — model.cc ews)
   auto x3 = [this](const QLin& w, const PCtx& c, const bf16* x, int ldx, bf16* y, int ldy) {
     qlinear(w, ek(), x, c.n, ldx, y, c.s, ews(c.sid), ldy);
+  };
+  // (ablit sidecar, load.h R1) the rank-1 correction after a linear's call on the same rows: nothing when off
+  auto r1 = [](const R1& r, const PCtx& c, const bf16* x, int ldx, bf16* y, int ldy) {
+    if (r.on()) r1_apply(x, ldx, r.k, r.z, r.q, r.c, y, ldy, r.n, c.n, c.s);
   };
   struct SV {
     const DsaSeq* dseq;
@@ -249,6 +256,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         x3(BW(c.layer).g.wo, c, R0(c, b.CORE, kGdpCore), kGdpCore, R0(c, b.U, H), H);  // (a partial: the input half)
+        r1(BW(c.layer).g.wo_r1, c, R0(c, b.CORE, kGdpCore), kGdpCore, R0(c, b.U, H), H);  // (ablit: this half's share)
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { xw(W_.blocks[L].g.wo, v); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bU;
@@ -456,6 +464,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         x3(BW(c.layer).d.wo, c, R0(c, b.O, kDsaQ), kDsaQ, R0(c, b.U, H), H);
+        r1(BW(c.layer).d.wo_r1, c, R0(c, b.O, kDsaQ), kDsaQ, R0(c, b.U, H), H);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { xw(W_.blocks[L].d.wo, v); };
       v.push_back(o);
@@ -491,6 +500,7 @@ void Engine::build_program() {
         const QLin& L = shared ? BW(c.layer).m.sh2 : BW(c.layer).f.w2;
         const int ld = shared ? sf_ld() : H;
         x3(L, c, R0(c, b.H1, hid), hid, R0(c, shared ? b.SF : b.F, ld), ld);  // (a partial: the input half)
+        if (shared) r1(BW(c.layer).m.sh2_r1, c, R0(c, b.H1, hid), hid, R0(c, b.SF, ld), ld);  // (ablit: its share)
       };
       o.weights = [this, shared](int L, std::vector<L2Range>& v) {
         xw(shared ? W_.blocks[L].m.sh2 : W_.blocks[L].f.w2, v);
@@ -592,6 +602,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         x3(BW(c.layer).m.up, c, R0(c, b.RN, kMoeLatent), kMoeLatent, R0(c, b.RT, H), H);
+        r1(BW(c.layer).m.up_r1, c, R0(c, b.RN, kMoeLatent), kMoeLatent, R0(c, b.RT, H), H);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { xw(W_.blocks[L].m.up, v); };
       v.push_back(o);
@@ -648,7 +659,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         embed_half(W_.embed, c.rank * kVocabHalf, kVocabHalf, H, d_ids_ + c.r0, c.n, R0(c, b.E, H), c.s);
-        // vision: the given rows (image tokens) — the tower's on rank 0, zeros on rank 1 (no lanes in such a step)
+        // vision: the given rows (image tokens) — the tower's output on rank 1, zeros on rank 0 (no lanes in such a step)
         if (nv_) vis::put_rows(b.E, H, d_vrows_, nv_, vemb_, vemb_ == nullptr, c.s);
       };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bE;
