@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -94,10 +94,13 @@ answers, against the original checkpoint run with Mistral's serving math (16-bit
   (their Curvature-Weighted DWM; "Derisked" is their name) changes 80 BF16 matrices of the original — attention `wo`,
   latent up and shared `w2` of blocks 18–49 — each by one rank-1 term W′ = W − c·q·zᵀ. The sidecar holds those 80
   terms (fp32 q, z, c); with it in the serving folder the engine subtracts c·q·(z·x) right after each of these linears
-  (a row-parallel one on each rank's half, before its all-reduce: no extra traffic), the pack untouched. Use: a folder
-  of the pack's files hard-linked (as for the drafter sidecar) plus `model-ablit-r1.safetensors` and `ablit.json`
-  (`hf download Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit --local-dir <that folder>`), then
-  `paths.weights` = that folder; the start logs `ablit sidecar: 80 rank-1 corrections`. Or make it yourself:
+  (a row-parallel one on each rank's half, before its all-reduce: no extra traffic), the pack untouched. Use:
+  `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines — every file of the serving folder
+  hard-linked (nothing copied, the original only read) plus `model-ablit-r1.safetensors` and `ablit.json` from that
+  repo at its pinned commit, sha256 checked — and `./start.sh --ablit` serves it (`paths.weights` stays the serving
+  folder; a `--set paths.weights=…` still wins). `./start.sh check --ablit` and every `--ablit` start show the
+  `[ablit]` line (the sidecar whole, its 80 rank-1 terms, the same files on both nodes); without the folder the start
+  stops and names that command. The engine logs `ablit sidecar: 80 rank-1 corrections`. Or make the two files yourself:
   `python3 tools/ablit_sidecar.py <out> --ckpt <the original checkpoint>` (torch; it reads only the 80 changed tensors
   of their repo, 3.78 GB, and checks every matrix is one rank-1 term of the original).
   Our probe on two Sparks (thinking on, served defaults, 4,096 tokens): of 16 refusal-type prompts one refused, one
@@ -161,6 +164,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; filled on two Sparks with 6 GiB a node left free) |
 | `server.fitq_act` | `a8_prefill` | Prompt chunks on int8 activations; `a16`: 16-bit activations everywhere (slower prompts) |
 | `decode.draft` | `true` | Speculative decoding with the MTP layer (`false`: plain decoding) |
+| `--ablit` (start, restart, check) | off | Serve the ablit variant: `paths.weights` + `-ablit` (Weights; `./start.sh download --ablit` makes it) |
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
 `/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none`

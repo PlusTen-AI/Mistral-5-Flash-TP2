@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.2 — 2026-12-24
+- `./start.sh --ablit` (start, restart, check): serves the ablit sidecar's folder, `paths.weights` + `-ablit` (`--set` still wins); `./start.sh download --ablit` makes it on both nodes (the serving folder's files hard-linked + the sidecar's two files from Hugging Face at a pinned commit, sha256 checked); the `[ablit]` line checks the sidecar whole (80 rank-1 terms, size and sha256) and the same files on both nodes, and a start stops naming that command when the folder is missing
+- image `m5f-plus:2903708b` (the same image as 1.0.0)
+
 ## 1.0.1 — 2026-12-24
 - vision: the tower split by columns over both nodes (8 heads and half of every layer's outputs a node, row gathers under the next chunk's work — the one-GPU tower's values bit for bit), 1.5–1.6 GiB of it a node; a 1540² image 2.97 → 2.59 s
 - memory: 6 GiB kept free a node (was 5; the 9 GiB pool ≈ 2.23M tokens on the test pair)

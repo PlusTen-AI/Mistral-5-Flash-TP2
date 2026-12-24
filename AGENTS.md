@@ -36,9 +36,11 @@ key if one was set.
 3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool.
 4. Optional: the drafter sidecar (README, Weights) — whether the folder already holds `drafter.json` and
    `model-drafter-nvfp4.safetensors` beside the pack. Without them the server still drafts (the pack's own MTP layer).
-5. Optional: the ablit sidecar (README, Weights) — only if the user asks for it: `model-ablit-r1.safetensors` and
-   `ablit.json` from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit` in a folder of the pack's files
-   hard-linked (its own folder: `paths.weights` then points there); the start logs `ablit sidecar: 80 rank-1 corrections`.
+5. Optional: the ablit variant (README, Weights) — only if the user asks for it. After the pack is in place,
+   `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines (the serving folder's files hard-linked
+   + `model-ablit-r1.safetensors` and `ablit.json` from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`,
+   3.2 MB); then check and start with `--ablit` (`paths.weights` stays the serving folder); the engine logs
+   `ablit sidecar: 80 rank-1 corrections`.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
 
@@ -115,11 +117,14 @@ One line per item, ending in `[check] ready to start`. What a red or yellow line
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port` / `weights_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on = "head"`: the weight files on the head, the small files on the worker): `./start.sh download` puts them in place |
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
+| `ablit` (with `--ablit`) | the `-ablit` folder missing on a machine: `./start.sh download --ablit`; present but its sidecar or files wrong: report (the line names the node and the file) |
 
 A good `weights` line: `<paths.weights> · index … · config … · 36 shards · 170 GiB · same on both` (37 with the
 drafter sidecar) (with
 `weights_on = "head"`: `on <head> · <worker> reads its half from it`). `image … built here on the first
-start` and `… copied from the head on the first start` are notes, not errors.
+start` and `… copied from the head on the first start` are notes, not errors. A good `ablit` line (with `--ablit`):
+`on (--ablit) · paths.weights = <…>-ablit · sidecar 80 rank-1 · sha256 abb5c6ad2485 = Plus-Ten/… @ a763acb · …'s N files
+there on both nodes (hard links N/N)`.
 
 ## 5. Start
 
