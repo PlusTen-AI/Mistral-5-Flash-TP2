@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.3 — 2026-12-25
+- common: 12-25 prefill work: fp32 reduce-scatter, the mHC library's fp32 input, the EXL3 prefill rule at more shapes, grouped prompt calls — all off by default, outputs unchanged; with common 1.6.31–1.6.32 (FITQ library, vision split, ablit hooks — unused unless the engine names them)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.2 — 2026-12-24
 - `./start.sh --ablit` (start, restart, check): serves the ablit sidecar's folder, `paths.weights` + `-ablit` (`--set` still wins); `./start.sh download --ablit` makes it on both nodes (the serving folder's files hard-linked + the sidecar's two files from Hugging Face at a pinned commit, sha256 checked); the `[ablit]` line checks the sidecar whole (80 rank-1 terms, size and sha256) and the same files on both nodes, and a start stops naming that command when the folder is missing
 - image `m5f-plus:2903708b` (the same image as 1.0.0)
