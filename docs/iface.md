@@ -214,7 +214,8 @@ are in), then the ring's own bootstrap with the neighbours on the cables (port +
   (cfg / tests `XX_LINKS`): `next=<hca>/<ip>/<peer_ip>[/<gid>]+<hca>/…;prev=…`, rails in order.
 - Calls (every rank, same order, stream-ordered, one in flight per transport, graph-capturable once warm):
   `all_reduce_bf16(buf, n, s)` · `all_reduce_f32(buf, n, s)` · `reduce_scatter_bf16(buf, n, s)` (buf [world·n]; rank r
-  ends with the sum in [r·n, (r+1)·n)) · `all_gather(pieces, np, M, s, bg)` (rank r's piece of row m lands at
+  ends with the sum in [r·n, (r+1)·n)) · `reduce_scatter_f32(buf, n, s)` *opt* (the same in fp32 — P905; the default is
+  `all_reduce_f32` of the whole buffer, the pair sends only the peer's half) · `all_gather(pieces, np, M, s, bg)` (rank r's piece of row m lands at
   dst + m·dst_ld + off + r·stride on every rank) · zero-copy `zc_alloc` / `put_ready` / `put_ok` / `put` (ZcPut.to =
   the receiving rank) *opt* · `exchange_rows(pieces, np, M, s, bg)` *opt* (the default is `all_gather` itself: a
   transport without it changes nothing) — all_gather's rows in world parts of ⌈M / world⌉ rows (the rows rank k owns,
