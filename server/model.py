@@ -198,6 +198,248 @@ WEIGHT_GLOBS = ("*.safetensors",)
 CKPT_MARKER = "fitq_manifest.json"
 CKPT_INDEX = "model.safetensors.index.json"
 
+# ./start.sh --ablit (server/control.py): the ablit variant — paths.weights = <serving folder>-ablit: every file of the
+# serving folder (the pack + the drafter sidecar) as a hard link + the ablit sidecar (model-ablit-r1.safetensors +
+# ablit.json, ABLIT_RELEASE; the engine applies its 80 rank-1 corrections at load — tools/tensor_table.py "Ablit
+# sidecar"); a paths.weights already ending in -ablit stays, a --set paths.weights wins as always. ./start.sh download
+# --ablit makes the folder on every node (ablit_make: hard links, the two files from Hugging Face, sha256 checked; the
+# original folder only read); check --ablit and every start look at it (ablit_check: the [ablit] line). README "Weights".
+ABLIT_SUFFIX = "-ablit"
+ABLIT_RELEASE = ("Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit",
+                 "a763acbaae7eedf32c0206a721d5ea4a40556cee",
+                 {"model-ablit-r1.safetensors": (3169368, "abb5c6ad24854b0bf14ee64c8011cd15a3073ba4633ea256c0d5819b04902a2a"),
+                  "ablit.json": (3033, "e39e9584fb4839491656b4d0187115aefb9f16f6058e86f3553fda8bd7781003")},
+                 80)  # (repo, revision, file → (bytes, sha256) as its SHA256SUMS, rank-1 corrections)
+ABLIT_FILES = tuple(ABLIT_RELEASE[2])  # (the sidecar, its description)
+
+
+def ablit_sets(S):
+    w = str(S["paths"]["weights"] or "").rstrip("/")
+    if not w:
+        raise ValueError("--ablit: set paths.weights (the serving folder: the pack + the drafter sidecar) first")
+    src = w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else w
+    return ([f"paths.weights={src + ABLIT_SUFFIX}"],
+            f"make it with `./start.sh download --ablit` (hard links of {src}'s files + the ablit sidecar from "
+            f"{ABLIT_RELEASE[0]}, on every node; README \"Weights\")")
+
+
+def _ablit_sidecar(folder):
+    """The ablit sidecar in folder (read here, on the head) → (rank-1 count, the two files' sha256); ValueError: what is
+    wrong. Checked as the table generator checks it (tools/tensor_table.py ablit_sidecar): ablit.json rank1, its keys
+    once each, the safetensors' tensors exactly <key>.r1_q / .r1_z / .r1_c, F32 vectors (r1_c [1]), size and sha256
+    ablit.json's."""
+    import hashlib
+    import json
+    import struct
+    side, desc = (os.path.join(folder, x) for x in ABLIT_FILES)
+    for p in (side, desc):
+        if not os.path.isfile(p):
+            raise ValueError(f"{os.path.basename(p)} missing")
+    raw = open(desc, "rb").read()
+    try:
+        rj = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"{ABLIT_FILES[1]}: not JSON") from None
+    keys = rj.get("keys") or []
+    if rj.get("format") != "rank1" or rj.get("file") != ABLIT_FILES[0] or len(set(keys)) != len(keys) or not keys:
+        raise ValueError(f"{ABLIT_FILES[1]}: not a rank1 description of {ABLIT_FILES[0]} with distinct keys")
+    data = open(side, "rb").read()
+    n = struct.unpack("<Q", data[:8])[0] if len(data) >= 8 else 0
+    try:
+        hdr = json.loads(data[8:8 + n]) if 0 < n < len(data) else None
+    except ValueError:
+        hdr = None
+    if not isinstance(hdr, dict):
+        raise ValueError(f"{ABLIT_FILES[0]}: not a safetensors file")
+    hdr.pop("__metadata__", None)
+    want = {f"{k}.{leaf}" for k in keys for leaf in ("r1_q", "r1_z", "r1_c")}
+    if set(hdr) != want:
+        raise ValueError(f"{ABLIT_FILES[0]}: its tensors are not the {len(keys)} keys' r1_q / r1_z / r1_c")
+    if any(v.get("dtype") != "F32" or len(v.get("shape", ())) != 1 or (k.endswith(".r1_c") and v["shape"] != [1])
+           for k, v in hdr.items()):
+        raise ValueError(f"{ABLIT_FILES[0]}: a tensor not an F32 vector (r1_c [1])")
+    sha = hashlib.sha256(data).hexdigest()
+    if len(data) != rj.get("bytes") or sha != rj.get("sha256"):
+        raise ValueError(f"{ABLIT_FILES[0]}: {len(data)} B sha256 {sha[:12]}, {ABLIT_FILES[1]} says "
+                         f"{rj.get('bytes')} B {str(rj.get('sha256'))[:12]}")
+    return len(keys), (sha, hashlib.sha256(raw).hexdigest())
+
+
+def _ablit_where(ctl):
+    """(the --ablit folder, its source folder — "" when the folder does not end in ABLIT_SUFFIX: a --set one)"""
+    w = ctl.S["paths"]["weights"].rstrip("/")
+    return w, (w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else "")
+
+
+def _ablit_list(ctl, r, w, src):
+    """rank r's look: (the two files' sha256 or "", {file: (bytes, inode)} of w, the same of src or None)"""
+    import shlex
+    q = shlex.quote
+    sums = " ".join(q(os.path.join(w, x)) for x in ABLIT_FILES)
+    o = ctl.sh(r, f"for f in {sums}; do echo \"$(sha256sum < \"$f\" 2>/dev/null | cut -c1-64)\"; done; echo --; "
+                  f"find {q(w)} -type f -printf '%s %i %P\\n' 2>/dev/null; echo --; " +
+                  (f"find {q(src)} -type f -printf '%s %i %P\\n' 2>/dev/null" if src else "true")).stdout
+    parts = (o.split("--\n") + ["", ""])[:3]
+
+    def files(t):
+        out = {}
+        for line in t.splitlines():
+            s, i, name = (line.split(" ", 2) + ["", ""])[:3]
+            if name:
+                out[name] = (int(s), i)
+        return out
+    return tuple(parts[0].split()), files(parts[1]), (files(parts[2]) if src else None)
+
+
+def ablit_check(ctl):
+    """(control.py ablit_state, once the folder's MARKER is on the head) → (what is wrong, "" = good; the [ablit]
+    line's words): the sidecar whole on the head (_ablit_sidecar), the same two files (sha256) on every node, every file
+    of the source folder there at its size (hard links counted)."""
+    w, src = _ablit_where(ctl)
+    how = ablit_sets(ctl.S)[1]
+    try:
+        n, sums = _ablit_sidecar(w)
+    except ValueError as e:
+        return f"{w} on {ctl.node(0)}: {e} — move it away, then {how}", ""
+    rel = tuple(v[1] for v in ABLIT_RELEASE[2].values())
+    words = (f"sidecar {n} rank-1 · sha256 {sums[0][:12]} " +
+             (f"= {ABLIT_RELEASE[0]} @ {ABLIT_RELEASE[1][:7]}" if sums == rel and n == ABLIT_RELEASE[3]
+              else "(not the release's: made by tools/ablit_sidecar.py?)"))
+    linked = []
+    for r in ctl.ranks:
+        got, have, orig = _ablit_list(ctl, r, w, src)
+        if not have:
+            return f"{w}: not on {ctl.node(r)} — {how}", words
+        if got != sums:
+            return (f"{w} on {ctl.node(r)}: {', '.join(ABLIT_FILES)} not the head's (sha256) — move it away, then "
+                    f"{how}"), words
+        if orig is not None:
+            if not orig:
+                return f"{src} on {ctl.node(r)}: no files to compare with", words
+            miss = [f for f, (s, _) in orig.items() if have.get(f, (None,))[0] != s]
+            if miss:
+                return (f"{w} on {ctl.node(r)}: {len(miss)} of {src}'s files missing or of another size "
+                        f"({miss[0]}…) — move it away, then {how}"), words
+            linked.append(sum(1 for f, (_, i) in orig.items() if have[f][1] == i))
+    if src:
+        words += (f" · {os.path.basename(src)}'s {len(orig)} files there on {ctl.nodes_txt} (hard links "
+                  f"{'/'.join(map(str, linked))})")
+    else:
+        words += f" · same on {ctl.nodes_txt}"
+    return "", words
+
+
+def _ablit_fetch(name, dst, size, sha):
+    """ABLIT_RELEASE's file `name` into dst (stdlib; HF_ENDPOINT, HF_TOKEN from the environment — the token only as the
+    header), its size and sha256 checked; → "" or what failed"""
+    import hashlib
+    import time
+    import urllib.request
+    ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    url = f"{ep}/{ABLIT_RELEASE[0]}/resolve/{ABLIT_RELEASE[1]}/{name}"
+    hdr = {"User-Agent": "plus-ablit/1.0"}
+    if os.environ.get("HF_TOKEN"):
+        hdr["Authorization"] = "Bearer " + os.environ["HF_TOKEN"]
+    err = ""
+    for t in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=120) as r:
+                data = r.read()
+            got = hashlib.sha256(data).hexdigest()
+            if len(data) == size and got == sha:
+                with open(dst, "wb") as f:
+                    f.write(data)
+                return ""
+            err = f"{name}: {len(data)} B sha256 {got[:12]}, want {size} B {sha[:12]}"
+        except Exception as e:  # noqa: BLE001 (any network failure: tried again, then said)
+            err = f"{url}: {e}"
+        time.sleep(3 * (t + 1))
+    return err
+
+
+def ablit_make(ctl, args):
+    """./start.sh download --ablit [--dry-run] (control.py): the --ablit folder on every node where it is missing —
+    <folder>.part: hard links of every file of the source folder (cp -al; the original only read), the two sidecar files
+    (fetched once on the head, copied to the workers), their sha256 checked on that node, renamed into place; a node
+    that has the folder keeps it. Then the [ablit] line (ablit_check). → exit code"""
+    import shlex
+    import shutil
+    import subprocess
+    import tempfile
+    import qlog
+    q = shlex.quote
+    other = [a for a in args if a != "--dry-run"]
+    if other:
+        qlog.fail("download", f"download --ablit takes only --dry-run (not {other[0]!r}) — the pack itself: "
+                              "./start.sh download (without --ablit)")
+    w, src = _ablit_where(ctl)
+    if not src:
+        qlog.fail("ablit", f"paths.weights {w} (--set) does not end in {ABLIT_SUFFIX}: download --ablit makes "
+                           f"<serving folder>{ABLIT_SUFFIX} from paths.weights — leave paths.weights at the serving folder")
+    part = w + ".part"
+    st = {}
+    for r in ctl.ranks:
+        st[r] = ctl.sh(r, f"if [ -f {q(w)}/{CKPT_MARKER} ]; then echo have; elif [ -e {q(w)} ]; then echo other; "
+                          f"elif [ ! -f {q(src)}/{CKPT_MARKER} ]; then echo nosrc; "
+                          f"elif [ -e {q(src)}/{ABLIT_FILES[1]} ]; then echo ablit; else echo make; fi").stdout.strip()
+        n = ctl.node(r)
+        if st[r] == "nosrc":
+            qlog.fail("ablit", f"{n}: {src} holds no pack (no {CKPT_MARKER}) — ./start.sh download first (without --ablit)")
+        if st[r] == "other":
+            qlog.fail("ablit", f"{n}: {w} exists without the pack's {CKPT_MARKER} — move it away, then run again")
+        if st[r] == "ablit":
+            qlog.fail("ablit", f"{n}: {src} has an {ABLIT_FILES[1]} of its own — paths.weights should be the serving "
+                               f"folder without the sidecar")
+        if st[r] not in ("have", "make"):
+            qlog.fail("ablit", f"{n}: no answer ({st[r] or 'ssh failed'})")
+    todo = [r for r in ctl.ranks if st[r] == "make"]
+    if "--dry-run" in args:
+        for r in ctl.ranks:
+            qlog.info("download", f"dry run · {ctl.node(r)}: {w} " + (
+                "present (kept)" if st[r] == "have" else
+                f"would be made: hard links of {src}'s files + {', '.join(ABLIT_FILES)} from "
+                f"{ABLIT_RELEASE[0]} @ {ABLIT_RELEASE[1][:7]}"))
+        return 0
+    if todo:
+        stage = tempfile.mkdtemp(prefix="plus-ablit-")
+        try:
+            qlog.info("download", f"{ABLIT_RELEASE[0]} @ {ABLIT_RELEASE[1][:7]}: {', '.join(ABLIT_FILES)}")
+            for name, (size, sha) in ABLIT_RELEASE[2].items():
+                err = _ablit_fetch(name, os.path.join(stage, name), size, sha)
+                if err:
+                    qlog.fail("download", err)
+            want = " ".join(v[1] for v in ABLIT_RELEASE[2].values())
+            for r in todo:
+                n = ctl.node(r)
+                o = ctl.sh(r, f"rm -rf -- {q(part)} && mkdir -p {q(part)} && cp -al -- {q(src)}/. {q(part)}/ && echo ok")
+                if o.stdout.strip() != "ok":
+                    qlog.fail("ablit", f"{n}: hard links of {src} into {part} failed (the same disk?): "
+                                       f"{o.stderr.strip()[-200:]}")
+                files = [os.path.join(stage, x) for x in ABLIT_FILES]
+                if r == 0:
+                    for f in files:
+                        shutil.copyfile(f, os.path.join(part, os.path.basename(f)))
+                else:
+                    sa, t = ctl.data_ssh(r, fast=ctl.world > 2)
+                    c = subprocess.run(["rsync", "-a", "-e", shlex.join(sa), *files, f"{t}:{part}/"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    if c.returncode:
+                        qlog.fail("ablit", f"copy of the sidecar to {n} failed: {c.stderr.strip()[-200:]}")
+                sums = " ".join(q(os.path.join(part, x)) for x in ABLIT_FILES)
+                o = ctl.sh(r, f"[ \"$(for f in {sums}; do sha256sum < \"$f\" | cut -c1-64; done | xargs)\" = {q(want)} ] "
+                              f"&& mv -T -- {q(part)} {q(w)} && echo ok")
+                if o.stdout.strip() != "ok":
+                    qlog.fail("ablit", f"{n}: the sidecar's sha256 in {part} is not the release's, or the rename "
+                                       f"failed: {o.stderr.strip()[-200:]}")
+                qlog.info("download", f"{n}: {w} made")
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    bad, words = ablit_check(ctl)
+    if bad:
+        qlog.fail("ablit", bad)
+    qlog.ok("ablit", f"{w} · " + words + ("" if todo else " · present (nothing made)"))
+    return 0
+
 
 # MODEL (optional): rank 0's server process growth after start beyond rank 1's (GiB) — the post-load check's "rank 0
 # server" take (server/main.py; the common default 0.2 is DeepSeek-V4.1's). Nano's measurement, kept for Flash (the same
