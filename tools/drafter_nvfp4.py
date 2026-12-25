@@ -2,8 +2,7 @@
 """drafter_nvfp4.py — the drafter's 4-bit sidecar for a FITQ 2.0 pack (Mia-AiLab NemoChonk-Flash FITQ2 3.5bpw, which
 holds the MTP layer as the checkpoint stores it: BF16 linears + MXFP4 experts, and no draft head of its own).
 
-The drafter only proposes — the target verifies — so its formats are ours (CLAUDE.md §1 drafter rule: 4 bits; boss
-12-24: NVFP4). This writes, beside the pack (never into its files):
+The drafter only proposes — the target verifies — so its formats are ours (CLAUDE.md §1 drafter rule: 4 bits: NVFP4). This writes, beside the pack (never into its files):
   · the MTP layer's BF16 linears — mtp_linear, DSA wq / wk / wv / wo, indexer wq_b, latent down / up, shared w1 / w2 —
     as NVFP4 (from the pack's own BF16 records)
   · the draft head copy `output_draft` as NVFP4 from the ORIGINAL checkpoint's BF16 head (`output.weight`, @418b84aa;

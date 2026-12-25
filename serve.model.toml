@@ -21,25 +21,24 @@ weights_repo = "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw"
 weights_revision = "382e7a98a2a53b4e49c1c2e84782aa638bafaaef"
 
 [server]
-# the memory floors (plan.md §7, boss 12-18: admission 3, hard 2 — DeepSeek-V4.1 1.0.2's): below memory_floor_gib new
+# the memory floors (admission 3, hard 2 — DeepSeek-V4.1 1.0.2's): below memory_floor_gib new
 # requests wait (then 503); below memory_hard_floor_gib 503 at once and no new step graphs; the start's post-load check
 # (engine kv_pool_init): MemAvailable after the pool − the step graphs up to model.graph_cap − rank 0's HTTP process −
 # a dip ≥ the hard floor on each rank, else the start stops
 # serve.toml server.fitq_act: "a16" (the common default: the pack's values exactly), "a8" or "a8_prefill" (this engine has
 # both, server/model.py FITQ_ACT — LOSSY: a FITQ linear takes its rotated activation as int8 per (row, 128-block),
 # amax = max(|x|, 1e-8), a = rne(x · fl(127 / amax)), s = fl(amax / 127), exact int8 sums; the pack's manifest names "a8"
-# its route; the FP32 order is b12x's published SM121 contract — Mia's runtime is private). "a8_prefill" here (boss
-# 12-24 ~13:50: int8 for prefill where it is faster): the prompt chunks' trunk linears and routed experts A8
+# its route; the FP32 order is b12x's published SM121 contract — Mia's runtime is private). "a8_prefill" here (int8 for prefill where it is faster): the prompt chunks' trunk linears and routed experts A8
 # (kFitqMoePfA8: fitqe's A8 expert prompt path — unit M 8192 16.0 vs A16 21.0 ms), verify / draft / decode
 # A16 — the reply's tokens as the pack's values, the prompt's numbers (its KV, the first token) A8's. Loss: no KL of
-# its own (boss 12-24: no new KL); the all-A8 form's gate vs the A16 reference KL 0.035 / 0.00099 / 0.280 (fitqm C–D).
+# its own (no new KL); the all-A8 form's gate vs the A16 reference KL 0.035 / 0.00099 / 0.280 (fitqm C–D).
 # Gain (TP2 A–B, 8K cold chunk, results/runs/2026-12-24-fitq/fitqp): see result.md
 fitq_act = "a8_prefill"
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
 # after a minute with nothing running or waiting the engine lets go of what serving took beyond its warm-up (step and
-# draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the boss's
-# rule 12-18: an idle server is back at its memory after start
+# draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the rule:
+# an idle server is back at its memory after start
 memory_idle_reclaim_s = 60
 # a planned checkpoint inside a prompt fill is saved inside it (serve.toml server.checkpoint_inside; the binding's
 # fill_ckpt, at a multiple of 64 — the indexer keys' 64-token rows — every GDP core call split there, its state copied
@@ -48,13 +47,13 @@ memory_idle_reclaim_s = 60
 # 1,348–1,354 → 1,245–1,246 ms, 16K 2,419–2,491 → 2,306–2,345 ms; restored there + the rest: the cold read's logits
 checkpoint_inside = true
 # the pool costs 4,290 B a token on each node (DSA KV 528 B + index key 132 B × 12 layers + the MTP layer's, half the
-# positions a rank), so 9 GiB ≈ 2.25M tokens (the boss's floor: ≥ 2M); 16 slots' GDP states and 16-row records take
+# positions a rank), so 9 GiB ≈ 2.25M tokens (the floor: ≥ 2M); 16 slots' GDP states and 16-row records take
 # 73.6 MiB each a rank (1.15 GiB). The vision tower split by columns over the ranks (12-24 m5fvis, model/vision.h: rank 0
 # 1.53 GiB of it, rank 1 1.64 + its 0.13 output / staging rows — was 3.29 on rank 0): after the warm-up C–D hold 14.19 /
 # 14.22 GiB (+ the init pool's 1.25) for the pool (was 12.52 / 16.06 — the pool follows the smaller), so the pool is the
 # cap 9 GiB ≈ 2.23M tokens (4,608 chunks; was 8.8 ≈ 2.17M) and MemAvailable at ready 6.13 / 6.31 GiB (was 4.69 / 8.39) —
 # results/runs/2026-12-24-fitq/vision/result.md. memory_free_gib 6 (a whole number: the common default is an int, 5.5
-# stops the start): at least 6 GiB a rank after the pool, ≈ 5 after serving's graphs (the boss's ~5 GiB on rank 0);
+# stops the start): at least 6 GiB a rank after the pool, ≈ 5 after serving's graphs (≈ 5 GiB on rank 0 targeted);
 # min(15.44 − 6, 9) = the cap on C–D (A–B: MemTotal 1.56 GiB more); a node short of memory gets a smaller pool, not
 # less room (2M tokens = 8.0 GiB needs 14.0 there). The start check after it: 6.29 − the step graphs to model.graph_cap
 # (1.03), rank 0's HTTP process (1.0), a dip (0.5) = 3.75 ≥ the hard floor 2 (was 2.20)
@@ -81,7 +80,7 @@ idx_ws_mib = 512
 copy_rows = 16
 # OpenAI predicted outputs (common decode.prediction, default off): a request's `prediction` text is a second copy
 # source beside the slot's history for P168's copy rounds — the target verifies, so the reply's tokens are the same
-# with or without the field; not part of the cache key. On, as DeepSeek-V4.1 (the boss's 12-17 decision for the P168
+# with or without the field; not part of the cache key. On, as in DeepSeek-V4.1 (the setting for the P168
 # engines).
 prediction = true
 

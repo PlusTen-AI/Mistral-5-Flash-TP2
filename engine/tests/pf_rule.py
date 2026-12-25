@@ -11,7 +11,7 @@ tools/ref/m5f_ref.py --gdp-pf frost; off: the fp32 recurrence, the decode kind's
 A prefill-rule patch that changes the reference with it (REF_CHANGE: the official arithmetic, the reference dump made in
 the same form) has no floor in the off arm — that is the old form against the new reference. Its on arm is judged against
 the last verified gate of the engine against its own reference, the other settings the same (gate_floor.json: per world
-and prompt KL, top-1, NLL engine · reference, the source log; boss 12-23)."""
+and prompt KL, top-1, NLL engine · reference, the source log)."""
 import json
 import os
 import re

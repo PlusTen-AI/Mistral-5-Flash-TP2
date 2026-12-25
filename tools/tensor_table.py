@@ -1094,7 +1094,7 @@ NANO_CHUNK = 1.1        # Nano CHUNK_GIB per 4096 rows above 4096
 H_RATIO = 5632 / 3072   # Flash / Nano hidden: the row buffers' scale (upper bound: every non-weight part scaled)
 GRAPHS_GIB = 0.32 * 52 / 40 + 0.04   # Nano's step graphs 20 → 128 0.32 GiB (s4.md) + draft graphs 0.04 (mem.md), × blocks
 RANK0_GIB, DIP_GIB = 1.0, 0.5        # Nano RANK0_GIB (measured), common DIP_GIB
-FLOOR_ADMIT, FLOOR_HARD = 3.0, 2.0   # server.memory_floor_gib / memory_hard_floor_gib (boss 12-18)
+FLOOR_ADMIT, FLOOR_HARD = 3.0, 2.0   # server.memory_floor_gib / memory_hard_floor_gib
 
 
 def kv_token_bytes(p):
