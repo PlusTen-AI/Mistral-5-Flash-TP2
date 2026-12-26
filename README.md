@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.10** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.11** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -166,10 +166,11 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `decode.draft` | `true` | Speculative decoding with the MTP layer (`false`: plain decoding) |
 | `--ablit` (start, restart, check) | off | Serve the ablit variant: `paths.weights` + `-ablit` (Weights; `./start.sh download --ablit` makes it) |
 
-API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
-`/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none`
-turns it off, `minimal` / `low` → low, `medium` / `high` → high (also when not sent), `xhigh` / `max` → max. Design and
-checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs/model.md).
+API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions` (prompt log-probabilities: `echo` +
+`logprobs`, `prompt_logprobs`, up to 20 a position), `/v1/models`, `/tokenize`, `/detokenize`, `/version`, `/health`,
+`/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none` turns it off, `minimal` / `low` → low,
+`medium` / `high` → high (also when not sent), `xhigh` / `max` → max. Design and checks: [docs/design.md](docs/design.md),
+the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
 

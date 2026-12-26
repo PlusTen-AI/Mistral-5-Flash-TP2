@@ -813,6 +813,8 @@ void Engine::warm() {
   const auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaDeviceSynchronize());
   const double m0 = mem_available_gib();
+  // prompt_lp's tile (kernels/lp: [128][this rank's vocabulary half] fp32) now, before the pool takes the room left
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabHalf, c_.rank * kVocabHalf);
   int steps = 0;
   double took[2] = {0, 0};  // MemAvailable the eager runs / the graph captures took
   const int vr = has_drafter() ? c_.ndraft + 1 : 0;
