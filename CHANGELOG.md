@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.11 — 2026-12-26
+- prompt log-probabilities on `/v1/completions` (vLLM's `echo` + `logprobs` and `prompt_logprobs`, up to 20 a position; was a 400): the engine's hook on the common pass — the model's own head over the prompt rows (`output` FITQ2 fq6 as the pack stores it, the decode logits' kernel and form, fp32, no soft cap; each rank its vocabulary half, one gather), the log-softmax in double; a request that does not ask runs as before
+
 ## 1.0.10 — 2026-12-26
 - common: scheduler: an engine's last_ckpt reads the last prompt piece and its planned checkpoint as one step (DeepSeek-V4.1 only; other engines unchanged)
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

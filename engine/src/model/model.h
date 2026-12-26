@@ -49,6 +49,7 @@
 #include "kernels/exl3/exl3_dense.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/linear/linear.h"
+#include "kernels/lp/lp.h"
 #include "kernels/moe/moe.h"
 #include "model/load.h"
 #include "model/vision.h"
@@ -165,6 +166,10 @@ class Engine {
   // rows (MtpRows: slot, pos0, n, row, next tokens — the last row's next is the caller's `next` or −1, held); after a
   // verify's commit the kept rows go to the next draft() call (GLM-5.3-Flash's frame).
   const bf16* hidden() const { return HN_; }
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it (every prompt step computes every row's
+  // final-norm row: no prompt_lp_next)
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   const bf16* emb() const;
   const ModelW& model_w() const { return W_; }
 #if M5F_MTP
@@ -279,6 +284,7 @@ class Engine {
   size_t buf_bytes_ = 0;  // the step buffers' device bytes
   bf16* HN_ = nullptr;
   float* LOG_ = nullptr;
+  std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made by warm() before the pool is sized, else at its first call)
   // the drafter
 #if M5F_MTP
   Mtp* mtp_ = nullptr;  // (owned)

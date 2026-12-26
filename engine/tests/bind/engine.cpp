@@ -32,6 +32,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "iface_bind.h"
+#include "lp_bind.h"
 #include "spec_bind.h"
 
 using namespace PLUS_NS;
@@ -584,6 +585,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     spec_mask(s, v);
   }, py::arg("slot"), py::arg("mask"));
   m.def("draft_at", &draft_at, py::arg("slot"), py::arg("last"), py::arg("pos"), py::arg("n") = 0, nogil());
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
