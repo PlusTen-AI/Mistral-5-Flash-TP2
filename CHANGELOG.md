@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.12 — 2026-12-27
+- common: server.slots default 4 → 8 (engines that set their own keep it)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.11 — 2026-12-26
 - prompt log-probabilities on `/v1/completions` (vLLM's `echo` + `logprobs` and `prompt_logprobs`, up to 20 a position; was a 400): the engine's hook on the common pass — the model's own head over the prompt rows (`output` FITQ2 fq6 as the pack stores it, the decode logits' kernel and form, fp32, no soft cap; each rank its vocabulary half, one gather), the log-softmax in double; a request that does not ask runs as before
 
