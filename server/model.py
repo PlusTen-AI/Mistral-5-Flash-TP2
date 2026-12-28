@@ -198,6 +198,25 @@ WEIGHT_GLOBS = ("*.safetensors",)
 CKPT_MARKER = "fitq_manifest.json"
 CKPT_INDEX = "model.safetensors.index.json"
 
+# The drafter sidecar (tools/drafter_nvfp4.py: the MTP layer's 10 BF16 linears and a copy of the head at NVFP4 —
+# tools/tensor_table.py "Drafter sidecar"), published as DRAFTER_RELEASE: ./start.sh download puts its two files into
+# paths.weights beside the pack (download_extra below → control.py download_hook: on the head, copied to the worker
+# with weights_on "both"; sha256 checked; a file already there with its sha256 kept), so the serving folder is the pack
+# + the sidecar. A start without them drafts with the MTP layer as the pack stores it (the target's head).
+DRAFTER_RELEASE = ("Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-drafter",
+                   "eaea41ea6566a39bde77685d7516f63412ae949e",
+                   {"model-drafter-nvfp4.safetensors": (978079396,
+                                                        "2e0a419e709df2191c0f6efa852171d43345826ca6a5d206fa2a4c6aadc97e9f"),
+                    "drafter.json": (4814, "1bcbc7d6f4fae0153f793af8eacf7e5eaa84fc6023d7dadcfa0c13f9abb0a457")})
+# (repo, revision, file → (bytes, sha256) as its SHA256SUMS)
+
+
+def download_extra(S):
+    """./start.sh download (server/control.py download_hook): the drafter sidecar's two files (DRAFTER_RELEASE) into
+    the checkpoint folder. → [(repo, revision, file, dest relative to the checkpoint folder, sha256)]"""
+    repo, rev, files = DRAFTER_RELEASE
+    return [(repo, rev, f, f, sha) for f, (_, sha) in files.items()]
+
 # ./start.sh --ablit (server/control.py): the ablit variant — paths.weights = <serving folder>-ablit: every file of the
 # serving folder (the pack + the drafter sidecar) as a hard link + the ablit sidecar (model-ablit-r1.safetensors +
 # ablit.json, ABLIT_RELEASE; the engine applies its 80 rank-1 corrections at load — tools/tensor_table.py "Ablit

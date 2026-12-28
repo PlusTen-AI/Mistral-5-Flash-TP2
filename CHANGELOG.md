@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.15 — 2026-12-28
+- `./start.sh download` fetches the drafter sidecar too (`model-drafter-nvfp4.safetensors` + `drafter.json`, 0.98 GB, from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-drafter` @ `eaea41ea`, sha256 checked) into the pack's folder on both machines — a fresh install gets the README's speed; a folder that already holds the pack gets it by running the download again. `tools/drafter_nvfp4.py` stays as how it was made
+- prompt speed of the FITQ A8 prompt chunks, each patch bitwise its base (the same weights, the same outputs: golden unchanged, every stage): the cached A8 GEMM persistent, the GDP input's wq ‖ wk ‖ wv ‖ wo_gate and the DSA wq ‖ wk ‖ wv each one launch (P1410 `fitq_pf8n`, Muse Glimmer's form); its grid leaves one SM to the prefill lanes' collectives, so the reduce-scatter and gather run under it (P4798 `fitq_pf_res`; P1410 alone lost: 2,973 ms). An 8,192-row chunk at position 0 on one pair 2,871 → 2,798 ms; decode / verify / drafts unchanged (Glimmer's P1406 / P1411 not taken: the same bits, no verify gain at Flash's rows)
+- speed (bench_lite --std, one pair): prefill 16K 2,664 → 2,688 tok/s (7.2 s), 32K 2,614 → 2,726 (14.7 → 14.1 s), 64K 2,742 → 2,799 (23.8 → 23.3 s), 128K 2,662 → 2,747 (48.9 → 47.4 s) — against 1.0.0's README numbers; the decode path is unchanged, so the README keeps 1.0.0's decode numbers
+- common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task (decode numbers comparable across versions); FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.14 — 2026-12-28
 - common: common FITQ: fused SwiGLU prompt GEMM (fitq_glu_n) and FitqModel::pf_res — off by default
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

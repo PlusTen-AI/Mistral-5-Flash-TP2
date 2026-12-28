@@ -21,9 +21,10 @@ Mistral's own serving code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, engine 1.0.0 on one pair, 2026-12-24, alone on its
-     machines, the pack with the drafter sidecar (Weights). A new version adds a table and keeps the earlier ones. -->
-**Engine 1.0.0**
+<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, on one pair alone on its machines, the pack with the
+     drafter sidecar (Weights). Prefill: engine 1.0.15, 2026-12-28 (1.0.0's in its own column); decode: engine 1.0.0,
+     2026-12-24 (the decode path is unchanged since). A new version adds its numbers and keeps the earlier ones. -->
+**Engine 1.0.15** (faster prompt reading; the decode path is unchanged, so the decode numbers are 1.0.0's)
 
 | Decode (8K context · effort max · T 1.0 · 2,048 tokens) | 1 agent | 4 at once (total) |
 | :--- | ---: | ---: |
@@ -31,12 +32,12 @@ Mistral's own serving code, which does not run on the Spark.
 | JSON | 40.4 tok/s | 99.6 tok/s |
 | prose | 36.9 tok/s | 89.3 tok/s |
 
-| Prefill (a cold prompt · one request) | tok/s | first token |
-| :--- | ---: | ---: |
-| 16K | 2,664 | 7.2 s |
-| 32K | 2,614 | 14.7 s |
-| 64K | **2,742** | 23.8 s |
-| 128K | 2,662 | 48.9 s |
+| Prefill (a cold prompt · one request) | tok/s | first token | 1.0.0 · tok/s |
+| :--- | ---: | ---: | ---: |
+| 16K | 2,688 | 7.2 s | 2,664 |
+| 32K | 2,726 | 14.1 s | 2,614 |
+| 64K | **2,799** | 23.3 s | 2,742 |
+| 128K | 2,747 | 47.4 s | 2,662 |
 
 **1M context per request · 16 requests at once · a shared KV pool of ≈ 2.2M tokens.**
 
@@ -48,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -84,11 +85,12 @@ answers, against the original checkpoint run with Mistral's serving math (16-bit
 - **The pack**: Mia-AiLab's FITQ 2.0 encoding of `mistralai/NemoChonk-Flash-422B-A24B-Preview` @ `418b84aa` — routed
   experts 3.5 bits, the other large linears 5 bits, the head 6 bits; the MTP layer and the vision tower in it as the
   checkpoint stores them, and every tensor it does not encode the checkpoint's own bytes.
-- **The drafter sidecar** (0.98 GB): the MTP layer's linears and a copy of the head at 4 bits (NVFP4), written beside
-  the pack by `tools/drafter_nvfp4.py` from the pack and the original checkpoint's head (the serving folder = the pack's
-  files hard-linked + the sidecar). Without it the MTP layer drafts as the pack stores it, with the target's head.
-  The numbers above are with it.
-- A copy on each Spark, at the same path; `./start.sh download` fetches the pack at its pinned commit onto both.
+- **The drafter sidecar** (0.98 GB, [`Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-drafter`](https://huggingface.co/Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-drafter)):
+  the MTP layer's linears and a copy of the head at 4 bits (NVFP4) — `model-drafter-nvfp4.safetensors` and
+  `drafter.json`, made by `tools/drafter_nvfp4.py` from the pack and the original checkpoint's head. Without it the MTP
+  layer drafts as the pack stores it, with the target's head. The numbers above are with it.
+- A copy on each Spark, at the same path; `./start.sh download` fetches the pack and the drafter sidecar (beside the
+  pack's files, sha256 checked) at their pinned commits onto both — the serving folder.
 - **The ablit sidecar** (optional, 3.2 MB, [`Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`](https://huggingface.co/Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit)):
   Blackfrost-Research's [NemoChonk-Flash-422B-A24B-Derisked](https://huggingface.co/Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked)
   (their Curvature-Weighted DWM; "Derisked" is their name) changes 80 BF16 matrices of the original — attention `wo`,

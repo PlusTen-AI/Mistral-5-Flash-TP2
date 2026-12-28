@@ -34,8 +34,9 @@ key if one was set.
    If not: a folder with ~185 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
 3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool.
-4. Optional: the drafter sidecar (README, Weights) — whether the folder already holds `drafter.json` and
-   `model-drafter-nvfp4.safetensors` beside the pack. Without them the server still drafts (the pack's own MTP layer).
+4. Nothing to ask for the drafter sidecar (README, Weights: `model-drafter-nvfp4.safetensors` and `drafter.json`,
+   0.98 GB): `./start.sh download` puts it beside the pack, also into a folder that already holds the pack. Without it
+   the server still drafts (the pack's own MTP layer), slower.
 5. Optional: the ablit variant (README, Weights) — only if the user asks for it. After the pack is in place,
    `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines (the serving folder's files hard-linked
    + `model-ablit-r1.safetensors` and `ablit.json` from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`,
@@ -86,8 +87,9 @@ worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
 weights = "/data/models/NemoChonk-Flash-FITQ2-3.5bpw"   # the pack's folder (same path on both)
 ```
 
-Pack missing: look first, then download (`HF_TOKEN` is used if set). It fetches the pack at its pinned
-commit into `paths.weights` on both machines (with `weights_on = "head"`: on the head, and the small files to the
+Pack or drafter sidecar missing: look first, then download (`HF_TOKEN` is used if set). It fetches the pack and the
+drafter sidecar (`Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-drafter`, sha256 checked) at their pinned
+commits into `paths.weights` on both machines (with `weights_on = "head"`: on the head, and the small files to the
 worker); what is already in place is kept.
 
 ```sh
@@ -95,8 +97,9 @@ worker); what is already in place is kept.
 ./start.sh download             # into each machine's folder
 ```
 
-A rerun resumes. It ends with `[download] checkpoint on both nodes · 36 shards · 170 GiB` (with `weights_on = "head"`:
-`checkpoint on <head> · its small files on <worker>`).
+A rerun resumes. It ends with `[download] checkpoint on both nodes · 36 shards · 170 GiB` (37 shards · 171 GiB once the
+sidecar is there; with `weights_on = "head"`: `checkpoint on <head> · its small files on <worker>`), then
+`[download] model-drafter-nvfp4.safetensors, drafter.json in <paths.weights> on both nodes · … sha256 2e0a419e709d, …`.
 
 ## 4. Check
 
@@ -119,12 +122,13 @@ One line per item, ending in `[check] ready to start`. What a red or yellow line
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
 | `ablit` (with `--ablit`) | the `-ablit` folder missing on a machine: `./start.sh download --ablit`; present but its sidecar or files wrong: report (the line names the node and the file) |
 
-A good `weights` line: `<paths.weights> · index … · config … · 36 shards · 170 GiB · same on both` (37 with the
-drafter sidecar) (with
-`weights_on = "head"`: `on <head> · <worker> reads its half from it`). `image … built here on the first
-start` and `… copied from the head on the first start` are notes, not errors. A good `ablit` line (with `--ablit`):
+A good `weights` line: `<paths.weights> · index … · config … · 37 shards · 171 GiB · same on both` (36 · 170 without
+the drafter sidecar: `./start.sh download` adds it) (with `weights_on = "head"`: `on <head> · <worker> reads its half
+from it`). `image … built here on the first start` and `… copied from the head on the first start` are notes, not
+errors. A good `ablit` line (with `--ablit`):
 `on (--ablit) · paths.weights = <…>-ablit · sidecar 80 rank-1 · sha256 abb5c6ad2485 = Plus-Ten/… @ a763acb · …'s N files
-there on both nodes (hard links N/N)`.
+there on both nodes (hard links N/N) · model-drafter-nvfp4.safetensors present · drafter.json present` (a sidecar file
+missing there: the start fetches it).
 
 ## 5. Start
 

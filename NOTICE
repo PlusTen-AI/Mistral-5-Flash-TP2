@@ -65,5 +65,6 @@ The model's math (docs/model.md) and the reference forward (tools/ref/m5f_fwd.py
 Not part of this repository (fetched by ./start.sh download, each under its own license):
   the model weights — Mia-AiLab's FITQ2 3.5bpw pack of mistralai/NemoChonk-Flash-422B-A24B-Preview
   (huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw @ 382e7a98; Mistral 5 Ecosystem Open-Weight
-  License, FITQ's notice above). The drafter sidecar is written locally by tools/drafter_nvfp4.py from that pack and the
-  checkpoint's head.
+  License, FITQ's notice above); the drafter sidecar (huggingface.co/Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-
+  3.5bpw-drafter @ eaea41ea; made by tools/drafter_nvfp4.py from that pack and the checkpoint's head; Mistral 5
+  Ecosystem Open-Weight License, Attribution notice: 2026 - Mistral).

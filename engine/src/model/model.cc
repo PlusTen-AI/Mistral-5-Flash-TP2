@@ -115,7 +115,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       auto sz = [](std::initializer_list<const QLin*> v) {
         size_t n = 0;
         for (const QLin* x : v)
-          if (x->fitq() && x->f.in >= 3072) n += size_t(x->f.in) * x->f.out;  // (the cache takes K ≥ 3072 only)
+          if (x->fitq()) n += fitq_dcache_bytes(x->f);  // (the cache takes K ≥ 3072 only, ≥ 2048 under P1410)
         return n;
       };
       for (const BlockW& B : W_.blocks) {
