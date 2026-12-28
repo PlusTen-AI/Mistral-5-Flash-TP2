@@ -167,7 +167,8 @@ FITQ_ACT = ("a8", "a8_prefill")
 # (our EXL3 pack's was 65.01 / 77.95). Since 12-24 m5fvis the vision tower is split by columns (model/vision.h): rank 0
 # holds 1.53 GiB of it (was 3.16 + its 0.13 output / staging buffers) → − 1.76 (results/runs/2026-12-24-fitq/vision);
 # rank 1 1.64 + the 0.13 buffers and the uneven layers' extra block (+0.32) → rank 0's + 0.56
-ENGINE_GIB = 93.5 + 0.125 - 1.76  # (+ the A8 prompt decode cache, fitqp round 2: model.cc fitq_dcache_init, ≤ 127 MiB)
+ENGINE_GIB = 93.5 + 0.125 - 1.76 + 0.387  # (+ the A8 prompt decode cache, fitqp round 2: model.cc fitq_dcache_init, ≤ 127 MiB;
+                                          # + P4820 dsa_rsplit's stage, 396 MiB a rank — load log 12-28 rel-check)
 CHUNK_GIB = 2.0      # per 4096 chunk rows above 4096: step buffers (≈ 1.8× Nano's rows: H 5632, the wider GDP / DSA rows)
                      # + MoE scratch — estimate
 # growing caches a token on one rank: 12 DSA layers + the MTP layer × (528 B KV row + 132 B indexer key), split by
@@ -489,3 +490,7 @@ REUSE_SHORT = 0    # no generation prompt: the first prompt ends at [/INST] and 
 # the tokens a plain answer generates beside its text and its end token, hidden by the parser (usage counts them, as
 # vLLM): 0 when the generation prompt opens the answer
 ANSWER_FRAME = 0
+
+# [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
+# own (a cold prompt's tok/s, 128K, README 1.0.16)
+PREFIX_PREFILL_TPS = 2837

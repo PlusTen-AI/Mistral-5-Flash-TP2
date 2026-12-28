@@ -49,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -65,8 +65,9 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 - **Built for GB10.** The fork's expert and attention kernels need datacenter GPUs; here every kernel is written for
   the Spark — the pack's decode in registers on 16-bit activations for every generated token, int8 tensor cores for
   prompts — and the two Sparks share each layer over their ConnectX-7 cable with two-rail RDMA.
-- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), Mistral's
-  own chat encoder, tool calls held to the tool's schema by a grammar and parsed with the reasoning on the stream,
+- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning; idle
+  conversations' prefixes also kept on NVMe across restarts), the Responses API (Codex CLI, Agents SDK), JSON-schema
+  output, Mistral's own chat encoder, tool calls held to the tool's schema by a grammar and parsed with the reasoning on the stream,
   reasoning efforts mapped onto the model's low / high / max, images.
 - **One command.** `./start.sh` finds the cable, builds one Docker image for both Sparks and starts them; `./stop.sh`
   leaves nothing behind. Nothing is installed on the hosts.
@@ -147,7 +148,8 @@ all found.
 - **Docker** with the **NVIDIA Container Toolkit** on both, **key-based ssh** from the head to the worker,
   **Python ≥ 3.11** on the hosts (standard library only; nothing is installed on the hosts).
 - **The whole machine**: no other GPU process — the engine and its KV pool take about 110 GiB of each Spark's 121; on
-  each disk the pack (182.5 GB) and ~25 GB for the image.
+  each disk the pack (182.5 GB) and ~25 GB for the image, and up to 64 GiB for the prefix cache (`prefix.disk_gib`, with
+  20 GiB free beside it).
 
 ## Settings
 
@@ -162,16 +164,50 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `paths.weights` | **required** | The pack's folder, the same path on both |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` | Requests served at the same time |
+| `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; filled on two Sparks with 6 GiB a node left free) |
 | `server.fitq_act` | `a8_prefill` | Prompt chunks on int8 activations; `a16`: 16-bit activations everywhere (slower prompts) |
+| `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
+| `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |
+| `prefix.disk_gib` | `64` | Disk a node gives them at most (least recently used out); lower it when the disk is short of room — below this + 20 GiB free the start turns saving off |
+| `prefix.resident_gib` | `-1` (no limit) | KV pool memory idle conversations keep (no memory beyond the pool); lower it when many requests come at once (more pool room, more restores; `0` = an idle conversation goes to disk at once) |
 | `decode.draft` | `true` | Speculative decoding with the MTP layer (`false`: plain decoding) |
 | `--ablit` (start, restart, check) | off | Serve the ablit variant: `paths.weights` + `-ablit` (Weights; `./start.sh download --ablit` makes it) |
+
+Prefixes on disk (`prefix.*`): the conversations' KV is written to each node's own disk (folders `0700`, files `0600`)
+and stays across restarts until the cap pushes it out or you delete `<dir>`; prompts with images or video are not
+saved (read as before); a node's part that is missing, damaged or from another version (weights, engine, patches,
+KV layout) sends every node to a normal prefill. Running requests stay in memory only; an idle conversation stays in the
+KV pool, then in the OS page cache, then on disk. On, it takes 16 MiB of pinned host memory a node out of the KV pool
+(the pool that much smaller; the memory kept free and the floors stay).
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions` (prompt log-probabilities: `echo` +
 `logprobs`, `prompt_logprobs`, up to 20 a position), `/v1/models`, `/tokenize`, `/detokenize`, `/version`, `/health`,
 `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none` turns it off, `minimal` / `low` → low,
-`medium` / `high` → high (also when not sent), `xhigh` / `max` → max. Design and checks: [docs/design.md](docs/design.md),
+`medium` / `high` → high (also when not sent), `xhigh` / `max` → max.
+`/v1/responses` is OpenAI's Responses API on the same chat path — what Codex CLI and the OpenAI Agents SDK send (text,
+images, function / namespace / custom tools and their results, streamed events; `reasoning.effort` is
+`reasoning_effort`, `text.format` is `response_format`). Hosted tools (`web_search`, `mcp`, `code_interpreter`, …) are
+dropped as vLLM drops them: this server runs no tool, the client runs its own. With `store` (default true) a response
+stays in the head's memory for `GET /v1/responses/{id}` and `previous_response_id`, apart for each API key, until a
+restart (`server.responses_store_mib`, `server.responses_store_seconds`). `background: true` answers at once with status
+`queued` and runs the turn after the reply: `GET /v1/responses/{id}` polls it, `POST /v1/responses/{id}/cancel` stops it
+(it needs `store` and no `stream`; 64 at once, 16 an API key, `429` beyond). `truncation: "auto"` is a 400 (a prompt
+past the context is refused). A stream sends `: ping` after 25 s without an event.
+Tool calls stream as the model writes them (chat `tool_calls` deltas, `/v1/responses` `function_call_arguments.delta`),
+as Mistral's own parser streams them: the call's id and name with the first argument text, then the arguments as written,
+in pieces, and the call with its typed arguments at the reply's end under the same id.
+`logit_bias` (vLLM's: added to the logits before the penalties — the speculative rounds' target rows too, so the
+drafts' acceptance keeps the biased distribution) and the reply's log-probabilities (chat `logprobs` / `top_logprobs`,
+`/v1/completions` `logprobs` — with `echo` too —, up to 20 a token; the model's logits before any sampling change,
+vLLM's `raw_logprobs`); `/v1/responses` takes `logit_bias` as sent and `include: ["message.output_text.logprobs"]`
+with `top_logprobs`.
+`response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
+grammar (xgrammar, vLLM's structured-output backend): with thinking on, the thinking stays free and the grammar starts
+after `[/THINK]`. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place of the calls (TensorFold's
+rule); with `required` or a named function it is a 400. vLLM's `stop_token_ids` and `min_tokens` are served too.
+Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
@@ -182,6 +218,8 @@ served pack is Mia-AiLab's, in Morrowmake's [FITQ](https://github.com/Morrowmake
 2.0.0rc1, the reply parser (`server/chat_model.py`) from Mistral's vLLM fork, both Apache-2.0; `tekken.json` is read
 from the pack at run time. The model's math is written from Mistral's vLLM fork `Mistral5-NemoChonk-Preview`
 (`16916ca8`, Apache-2.0), used as the reference only. Other sources are listed in [NOTICE](NOTICE).
+Responses API: based on the design and tests of
+[PR #2](https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2) by oneES1.
 
 ## License
 

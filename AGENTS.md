@@ -33,15 +33,17 @@ key if one was set.
      the small files at the same path).
    If not: a folder with ~185 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
-3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool.
-4. Nothing to ask for the drafter sidecar (README, Weights: `model-drafter-nvfp4.safetensors` and `drafter.json`,
-   0.98 GB): `./start.sh download` puts it beside the pack, also into a folder that already holds the pack. Without it
-   the server still drafts (the pack's own MTP layer), slower.
-5. Optional: the ablit variant (README, Weights) — only if the user asks for it. After the pack is in place,
-   `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines (the serving folder's files hard-linked
-   + `model-ablit-r1.safetensors` and `ablit.json` from `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`,
-   3.2 MB); then check and start with `--ablit` (`paths.weights` stays the serving folder); the engine logs
-   `ablit sidecar: 80 rank-1 corrections`.
+3. Optional: a port other than 8888, an API key, fewer than 16 requests at once or a smaller KV pool. The prefix cache
+   is on: idle conversations' KV is saved on each machine's disk (up to 64 GiB a machine, in `<paths.work>/prefix`;
+   `prefix.disk_gib`, `prefix.dir`) and stays across restarts. Say so, and set `prefix.enabled = false` if the person
+   does not want conversations kept on disk. 4. Nothing to ask for the drafter sidecar (README, Weights:
+   `model-drafter-nvfp4.safetensors` and `drafter.json`, 0.98 GB): `./start.sh download` puts it beside the pack, also
+   into a folder that already holds the pack. Without it the server still drafts (the pack's own MTP layer), slower.
+   5. Optional: the ablit variant (README, Weights) — only if the user asks for it. After the pack is in place,
+   `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines (the serving folder's files
+   hard-linked + `model-ablit-r1.safetensors` and `ablit.json` from
+   `Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-ablit`, 3.2 MB); then check and start with `--ablit`
+   (`paths.weights` stays the serving folder); the engine logs `ablit sidecar: 80 rank-1 corrections`.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
 
@@ -61,7 +63,8 @@ The two machines must be joined by a ConnectX-7 cable with an IPv4 address on ea
 RDMA network interfaces and their addresses:
 
 ```sh
-ssh <worker> 'for n in /sys/class/infiniband/*/device/net/*; do i=${n##*/}; echo "$i $(ip -4 -br addr show dev $i | awk "{print \$3}")"; done'
+ssh <worker> 'for n in /sys/class/infiniband/*/device/net/*; do
+  i=${n##*/}; echo "$i $(ip -4 -br addr show dev $i | awk "{print \$3}")"; done'
 ```
 
 Pick the worker address that shares a subnet with one of the head's own CX7 addresses (same command on the head), and
@@ -71,7 +74,8 @@ stop: addressing the cable is a host change for the person.
 ## 3. Clone and configure (on the head)
 
 ```sh
-git clone https://github.com/PlusTen-AI/Mistral-5-Flash-TP2.git && cd Mistral-5-Flash-TP2
+git clone https://github.com/PlusTen-AI/Mistral-5-Flash-TP2.git \
+  && cd Mistral-5-Flash-TP2
 cp serve.local.toml.example serve.local.toml
 ```
 
@@ -81,10 +85,12 @@ Set the required values in `serve.local.toml`:
 [cluster]
 worker = "user@worker-host"        # as ssh reaches it from the head
 worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
-# weights_on = "head"              # only when the worker has no copy (default "both": the same path on each machine)
+# only when the worker has no copy (default "both": the same path on each machine)
+# weights_on = "head"
 
 [paths]
-weights = "/data/models/NemoChonk-Flash-FITQ2-3.5bpw"   # the pack's folder (same path on both)
+# the pack's folder (same path on both)
+weights = "/data/models/NemoChonk-Flash-FITQ2-3.5bpw"
 ```
 
 Pack or drafter sidecar missing: look first, then download (`HF_TOKEN` is used if set). It fetches the pack and the
@@ -93,7 +99,8 @@ commits into `paths.weights` on both machines (with `weights_on = "head"`: on th
 worker); what is already in place is kept.
 
 ```sh
-./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
+# nothing fetched or changed: what each node has and what would be fetched
+./start.sh download --dry-run
 ./start.sh download             # into each machine's folder
 ```
 
@@ -119,6 +126,7 @@ One line per item, ending in `[check] ready to start`. What a red or yellow line
 | `GPU <node>` | another GPU process holds the GPU or memory: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port` / `weights_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on = "head"`: the weight files on the head, the small files on the worker): `./start.sh download` puts them in place |
+| `prefix` | yellow `… below cap + 20 GiB: the start turns saving off`: a machine's free disk (with the saved files) is under `prefix.disk_gib` + 20 GiB — free room, lower `prefix.disk_gib` or put `prefix.dir` on another disk (a full path, the same on every machine); red: `prefix.dir` is not a full path |
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
 | `ablit` (with `--ablit`) | the `-ablit` folder missing on a machine: `./start.sh download --ablit`; present but its sidecar or files wrong: report (the line names the node and the file) |
 
@@ -133,14 +141,16 @@ missing there: the start fetches it).
 ## 5. Start
 
 ```sh
-nohup ./start.sh > start.log 2>&1 &      # first start: image build + copy to the worker + engine build
+# first start: image build + copy to the worker + engine build
+nohup ./start.sh > start.log 2>&1 &
 tail -f start.log
 ```
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build and its copy to
 the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 9.0 GiB · ≈ 2.23M
-tokens …` and `[serve] … · 16 slots · KV pool 9.0 GiB · ≤ 1,048,576 tokens a request · chunk 8192 · …` (the pool is
-what each machine's memory leaves after 6 GiB kept free, at most 9 GiB ≈ 2.25M tokens; much less than 9 GiB: report
+tokens …`, `[prefix] on · <dir> · cap 64 GiB a node · …` (`[prefix] saving off: …` = the disk is short: report it)
+and `[serve] … · 16 slots · KV pool 9.0 GiB · ≤ 1,048,576 tokens a request · chunk 8192 · …` (the pool is
+what each machine's memory leaves after 6 GiB kept free, at most 9 GiB ≈ 2.23M tokens; much less than 9 GiB: report
 what else uses the memory). If a rank stops, both go down and the line names the log folder
 (`.work/results/serve/`); read the last lines there and report them.
 
@@ -149,8 +159,11 @@ what else uses the memory). If a rank stops, both go down and the line names the
 ```sh
 curl -s http://127.0.0.1:8888/health                  # {"status": "ok", ...}
 curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "mistralai/NemoChonk-Flash-422B-A24B-Preview", "messages": [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}]}'
-python3 checks/server_check.py http://127.0.0.1:8888/v1 --only smoke     # every line ok, exit code 0
+  -d '{"model": "mistralai/NemoChonk-Flash-422B-A24B-Preview", "messages": [
+       {"role": "user", "content":
+        "What is the capital of France? Answer in one sentence."}]}'
+# every line ok, exit code 0
+python3 checks/server_check.py http://127.0.0.1:8888/v1 --only smoke
 ```
 
 With an API key, add `-H "Authorization: Bearer $KEY"` (and `--key` to `server_check.py`).
@@ -166,7 +179,11 @@ Tell the person:
 - Thinking is on by default. `reasoning_effort` `none` turns it off; `minimal` / `low` → the model's low effort,
   `medium` / `high` → high (also when not sent), `xhigh` / `max` → max. The reasoning comes back as
   `reasoning_content`.
-- Tools (OpenAI `tools` / `tool_calls`), images (`image_url` parts in user messages and tool results).
+- Tools (OpenAI `tools` / `tool_calls`, arguments streamed as the model writes them), images (`image_url` parts in user
+  messages and tool results), JSON output (`response_format`), the Responses API (`/v1/responses`, for Codex CLI and the
+  Agents SDK).
+- Idle conversations' prefixes are saved on each machine's disk (up to 64 GiB) and restored instead of prefilled when
+  that is faster; they stay across restarts (`prefix.enabled = false`: none).
 - Prompts are read on int8 activations (`server.fitq_act = "a8_prefill"`, the default); `"a16"` keeps 16-bit
   activations there too, at a slower prefill.
 - Up to 16 requests are served at once; more wait in line.

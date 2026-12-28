@@ -58,7 +58,7 @@ struct Engine::Bufs {
   bf16* GO = nullptr;    // GDP: the delta rule's output before the gated norm [1280]
   // program buffer ids
   int bS, bE, bA, bC, bFN, bU, bY, bDB, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO, bH1,
-      bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP;
+      bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP;
 };
 
 }  // namespace PLUS_NS

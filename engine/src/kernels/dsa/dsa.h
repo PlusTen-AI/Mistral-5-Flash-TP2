@@ -180,9 +180,40 @@ static_assert(kThrLU + 16 <= kThrRow && kThrFx % 16 == 0 && kThrWx2 % 16 == 0 &&
 void idx_thr_fence(const DsaCand* cand, int M, uint8_t* x, long ldx, cudaStream_t s);
 // x's records (both), cand → x's window of this rank, (L, U)
 void idx_thr_window(const DsaCand* cand, uint8_t* x, long ldx, int M, int rank, cudaStream_t s);
-// x's windows (both), (L, U), cand → idx [M][2048] (this rank's tokens, ascending), cnt [M]
+// x's windows (both), (L, U), cand → idx [M][2048] (this rank's tokens, ascending), cnt [M]; rec (P4820 dsa_rsplit):
+// also this rank's share as its record in each x row (kRsSrc — the rows of a row split's list exchange)
 void idx_thr_pick(const DsaCand* cand, const uint8_t* x, long ldx, const DsaSeq* seqs, int B, int M, int rank,
-                  int nrank, int* idx, int* cnt, cudaStream_t s);
+                  int nrank, int* idx, int* cnt, cudaStream_t s, bool rec = false);
+
+// ---- P4820 dsa_rsplit: TP2 prompt rows in a row split (each rank its rows' attention over every listed token) --------
+// A prompt row at a position below kRsMaxPos, on the rank that attends it: all 32 heads over the row's whole list — its
+// own tokens' rows from this rank's cache, the peer's from `stage` (the peer's local rows u at stage + u · 528: the rows
+// before the step gathered from the peer, the step's own rows written here from the step's k / v by dsa_kv_store with
+// the peer's DsaKv view — the same writer, the same bytes as the peer's cache) — in one pass → o (bf16: nrank 1's form,
+// the official single-pass attention); no partials, no merge. Not the position split's bits (its fold of two partials):
+// a prefill rule, judged by the correctness gate (--pf). The list: idx_merge's (P2971 off), else this rank's share
+// (idx_thr_pick) and the peer's record (exchanged) merged by dsa_rs_merge — the same list either way.
+constexpr int kRsMaxPos = 131072;           // rows / tokens below this (the records' uint16 local indices, the stage)
+constexpr int kRsStageRows = kRsMaxPos / 2;  // the peer's local rows a stage holds (a DSA layer)
+constexpr long kRsCacheRows = 1L << 30;      // a DSA layer's cache rows on this rank stay below this (the split's codes)
+constexpr int kRsRec = 16 + 2 * kDsaTop;     // a record: int count, 12 B, uint16 local index × 2048 (rsplit.cuh)
+constexpr int kRsDst = kThrLU + 16;          // both ranks' records in a CAND2 row (rank order: the exchange's slots)
+constexpr int kRsSrc = kRsDst + 2 * kRsRec;  // this rank's record (the exchange's source)
+static_assert(kRsDst % 16 == 0 && kRsRec % 16 == 0 && kRsSrc + kRsRec <= kThrRow, "the records in a CAND2 row");
+// the peer's view of a stage: its tokens land at their local index (no table, one slot)
+inline DsaKv dsa_kv_peer(const DsaKv& own, uint8_t* stage) {
+  DsaKv v;
+  v.kv = stage, v.rank = 1 - own.rank, v.nrank = 2;
+  return v;
+}
+// rows r0 … r0 + rows − 1 of a call (idx, cnt, x: the call's row 0; seqs: its view): this rank's share + the peer's
+// record (x row + kRsDst + peer · kRsRec) → the row's list (tokens ascending, −1 after) and count
+void dsa_rs_merge(int* idx, int* cnt, const uint8_t* x, long ldx, const DsaSeq* seqs, int B, int r0, int rows, int rank,
+                  cudaStream_t s);
+// q / idx / cnt / slot of M rows (dsa_attn's) → o [M][ldo] bf16: every listed token (c: this rank's cache, stage: the
+// peer's rows); max_pos as dsa_attn (the prefill form's choice: the same forms, the same bits a form)
+void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const int* slot, int M, DsaKv c,
+                 const uint8_t* stage, bf16* o, long ldo, cudaStream_t s, int max_pos = -1);
 
 // ---- parts (tests) ----------------------------------------------------------------------------------------------------
 // tests: the prefill attention's form — −1 by P2970 dsa_pfm, 0 k_pf (32 heads a CTA; P2034 as set), 1 k_pfr (one

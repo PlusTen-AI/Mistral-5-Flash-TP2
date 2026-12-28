@@ -19,6 +19,7 @@ import re
 PF_RULE = (
     "exl3_pf2",  # P1308: prefill EXL3 linear of the wide shapes, 64-k chains summed in fp32 (common kernels/exl3)
     "gdp_pf_chunk",  # P2966: the GDP prefill core in cuDNN Frost's chunked form (common kernels/delta delta_pfc.cuh)
+    "dsa_rsplit",  # P4820: the DSA prompt rows' attention in one pass over the whole list (no rank fold; kernels/dsa)
 )
 REF_CHANGE = ("gdp_pf_chunk",)  # P2966: the reference made with m5f_ref.py --gdp-pf frost
 HERE = os.path.dirname(os.path.abspath(__file__))

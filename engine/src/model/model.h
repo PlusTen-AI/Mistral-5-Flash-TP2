@@ -50,6 +50,7 @@
 #include "kernels/gdp/gdp.h"
 #include "kernels/linear/linear.h"
 #include "kernels/lp/lp.h"
+#include "kernels/lp/tok_lp.h"
 #include "kernels/moe/moe.h"
 #include "model/load.h"
 #include "model/vision.h"
@@ -137,6 +138,9 @@ class Engine {
   bool ckpt_save(int slot, int id);
   long ckpt_restore(int slot, int id);
   long ckpt_share(int dst, int id);
+  // [prefix] (tests/bind/disk_bind.h): a reset slot whose caches a disk load filled up to q — what ckpt_share sets
+  // beyond the caches (the history, the drafter's held row and its rows' generation, the MTP's books)
+  void disk_placed(int dst, long q);
   void ckpt_drop(int id) { cache_->ckpt_drop(id); }
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
@@ -170,6 +174,11 @@ class Engine {
   // last step's rows row0 … under the head, as the step's head op runs it (every prompt step computes every row's
   // final-norm row: no prompt_lp_next)
   LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
+  // *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; kernels/lp/tok_lp.h, model/lp.cc): the slots' bias
+  // entries and kept raw rows on every step's logit rows (step()'s end, after the head's gather — P812's verify halves
+  // when it kept them), the drawn tokens' records over the kept rows of the last step (a collective)
+  TokLp& tok_lp();
+  LpOut tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top);
   const bf16* emb() const;
   const ModelW& model_w() const { return W_; }
 #if M5F_MTP
@@ -285,6 +294,8 @@ class Engine {
   bf16* HN_ = nullptr;
   float* LOG_ = nullptr;
   std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made by warm() before the pool is sized, else at its first call)
+  std::unique_ptr<TokLp> tl_;  // logit_bias / tok_lp (made at the first call: nothing on the device until a slot asks)
+  void tok_tail();             // step()'s end: tl_'s tail on the step's logit rows (nothing while no slot asks)
   // the drafter
 #if M5F_MTP
   Mtp* mtp_ = nullptr;  // (owned)
@@ -308,12 +319,28 @@ class Engine {
   int M_ = 0, B_ = 0, R_ = 0, maxpos_ = 0;
   int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
   bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
+  // P4820 dsa_rsplit (layer.cc): this step's rows [0, rs_split_) take the DSA row split (a one-sequence prompt step:
+  // its rows below kRsMaxPos) — slot rs_slot_ from position rs_p0_; the stages lack the peer's rows from rs_from_
+  // (rs_gather fetches rs_from_ … rs_p0_ − 1 a layer). The stages ([kDsaLayers][kRsStageRows] rows of 528 B): the
+  // peer's rows of slot rs_have_slot_ below position rs_have_, valid while that slot's kv_gen_ is rs_have_gen_
+  bool rs_on_ = false;
+  int rs_split_ = 0, rs_p0_ = 0, rs_slot_ = -1, rs_from_ = 0;
+  uint8_t* rs_stage_ = nullptr;
+  bool rs_tried_ = false, rs_ok_ = true;
+  int rs_have_slot_ = -1;
+  long rs_have_ = 0;
+  uint64_t rs_have_gen_ = 0;
+  std::vector<uint64_t> kv_gen_;  // per slot: bumped when rows below its history may change (reset, set_history, ckpt)
+  bool rs_alloc();                // the stages (at init with the patch on, else at the first such step); false: none
+  uint8_t* rs_stage(int di) const { return rs_stage_ + size_t(di) * kRsStageRows * kDsaRow; }
+  int rs_gather(int di, bool async, cudaStream_t s);  // dsa.ctx's collective (a ticket, or −1)
   int* d_vrows_ = nullptr;  // vision: the given rows (device [max_rows]), their count, the embeddings
   bf16* d_zrow_ = nullptr;  // vision: a zero row [kHidden] (mtp_before_step: the rank without the tower's output)
   int nv_ = 0;
   const bf16* vemb_ = nullptr;
   std::vector<int> vrows_;
   bool prefill_ = false, verify_ = false;
+  bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<DsaSeq> dseq_, ldseq_;
   std::vector<int> lss_, lane_maxpos_;
