@@ -148,6 +148,23 @@ int main() {
     c.chain = {30.f};
     CHECK(!mtp_len_more({seq(qa)}, c, 1), "chain step of 30 ms drawn where it does not pay");
   }
+  {  // a copy in a shared round (spec_round_copy): copied tokens, no qp — whole (≤ cap − 1 at any temperature), its
+     // rows counted in the round; past the table's rows every draft
+    MtpLenSeq cp{nullptr, 10, 0, false};
+    cp.copy = true;
+    MtpLenSeq cs = cp;
+    cs.cap = 6, cs.prob = true;
+    const MtpCost c = cost(20.f, 1.f);
+    const auto k = mtp_lengths({seq(q1), cp}, c), k1 = mtp_lengths({seq(q1), seq(q1)}, c);
+    CHECK(k[1] == 10, "copy: every copied token (%d)", k[1]);
+    CHECK(k[0] <= k1[0] && 2 + k[0] + k[1] <= c.rmax, "copy rows in the round: %d (without %d)", k[0], k1[0]);
+    CHECK(mtp_lengths({seq(q1), cs}, c)[1] == 5, "sampled copy at cap 6: 5");
+    CHECK(mtp_lengths({cs}, MtpCost{})[0] == 5, "copy, no table: cap 6 → 5");
+    MtpLenSeq cl = cp;
+    cl.drafts = 15;
+    const auto kl = mtp_lengths({seq(q1), cl}, c);
+    CHECK(kl[0] == 3 && kl[1] == 15, "rows past the table: every draft (%d / %d)", kl[0], kl[1]);
+  }
   std::printf("%s (%d failed)\n", bad ? "FAILED" : "OK", bad);
   return bad != 0;
 }

@@ -481,8 +481,12 @@ void Engine::build_program() {
         Bufs& b = *b_;
         const QLin& L = shared ? BW(c.layer).m.sh1 : BW(c.layer).f.w1;
         bf16* h = R0(c, b.H1, hid);
-        x3(L, c, R0(c, b.FN, H), H, h, hid);
-        relu2c(h, hid, h, hid, c.n, hid, c.s);
+        // P1413 fitq_relu2c (prompt chunks, FITQ A8 + P1410): the clamped ReLU² in the GEMM's bf16 store — same bits
+        if (!(prefill_ && patch::on(patch::fitq_relu2c) &&
+              qlinear_relu2c(L, ek(), R0(c, b.FN, H), c.n, H, h, kRelu2C, c.s, ews(c.sid), hid))) {
+          x3(L, c, R0(c, b.FN, H), H, h, hid);
+          relu2c(h, hid, h, hid, c.n, hid, c.s);
+        }
       };
       o.weights = [this, shared](int L, std::vector<L2Range>& v) {
         xw(shared ? W_.blocks[L].m.sh1 : W_.blocks[L].f.w1, v);

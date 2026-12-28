@@ -356,6 +356,10 @@ void qlinear(const QLin& w, int kind, const bf16* x, int M, int ldx, float* y, c
   else exl3_linear(w.x, kind, x, M, ldx, y, s, ws, ldy);
 }
 size_t qws_bytes(const QLin& w, int M) { return w.fitq() ? fitq_ws_bytes(w.f, M) : exl3_ws_bytes(w.x, M); }
+bool qlinear_relu2c(const QLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s, void* ws,
+                    int ldy) {
+  return w.fitq() && fitq_linear_relu2c(w.f, kind, x, M, ldx, y, c, s, ws, ldy);
+}
 
 bool qlinear_n(const QCall* c, int n, int kind, int M, cudaStream_t s, void* ws) {
   if (n < 1 || n > 4) return false;

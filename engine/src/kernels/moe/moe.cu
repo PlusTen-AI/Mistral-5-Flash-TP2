@@ -39,6 +39,7 @@
 #include "kernels/moe/moe.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1244,7 +1245,15 @@ __global__ void __launch_bounds__(256, 2) k_fpf(const ExpArgs a, const int2 mr, 
 //   2026-12-24-fitq/fitqe). Measured, not kept (same bits): the GEMM as one CTA a (item, column block) (k_fw8: 20.1 ms
 //   — 1 CTA an SM, the empty CTAs of the windows' grids and every CTA's prologue / epilogue exposed); range j's down in
 //   one persistent launch with range j + 1's up (halved ranges, the int8 rows in two halves of xd: 16.5 ms — both
-//   kernels SM-busy); the epilogue 4 rows a warp at once on fwht128 (no gain).
+//   kernels SM-busy); the epilogue 4 rows a warp at once on fwht128 (no gain). 12-28 (results/runs/2026-12-28-m5f-moe;
+//   same bits each, test_moe_fitq --pf-stages 8192 --skew --ab, then the engine's pf_timeline 8192-row chunk @0):
+//   the main loop over the item's row tiles instead of pairs (odd counts: no zero-scale tile), the epilogue's
+//   constants by cp.async at the tile's start (shared memory), the epilogue in an interleaved layout (conflict-free
+//   slab reads, signs from the sign bit, tree reductions, the down's S as a reduce-scatter: down epilogue −23 % of its
+//   cycles, the up's −2 %), the producers' L2 prefetch of block kb + 3 — unit up / down within ±150 µs of 6.6 / 7.0 ms,
+//   engine moe.experts 944 → 930–945 ms a chunk (P4799 / P4810 / P4811 / P4812, retired). The phase profile (above
+//   fq8_loop): the up's epilogue 29 % of its time, its main loop ~1.5× the int8 MMA rate (the column-tile form's
+//   limit) — a register-resident epilogue needs whole-row warps and a shared decoded B (the 99 KB of shared memory).
 constexpr int kT8Row = 1600, kT8S = kLat, kT8SS = kLat + 4 * (kLat / 128);  // token row: bytes, s, S
 constexpr int kD8Row = 2 * kNi, kD8S = kNi, kD8C = kNi + 4 * (kNi / 128);   // member row: bytes, s, c
 static_assert(kT8SS + 4 <= kT8Row && kT8Row % 16 == 0 && kT8Row <= 2 * kLat, "token operand rows (xh's memory)");
@@ -1407,6 +1416,24 @@ __device__ __forceinline__ float sgn(const uint4 (&h)[2], int e) {
 // float(c) of a block's s8 sum (|c| ≤ 128 · 127 · 42 < 2^22): 1.5 · 2^23 + c in the bits, less 1.5 · 2^23 — exact,
 // the same value as the conversion, on the integer and fp32 pipes instead of the conversion unit
 __device__ __forceinline__ float i2f22(int c) { return __fsub_rn(__int_as_float(0x4B400000 + c), 12582912.0f); }
+// (M5F_MOE_PROF — a test build only, tests/prof_moe_fq8.py; the engine's build never has it, its code then the same
+// as without these lines) k_fq8's phase cycles a warp (clock64), summed over a launch's CTAs into g_fq8p[UP][k]:
+// consumers 0 tile-queue wait, 1 main loop, 2 its full waits, 3 epilogue, 4 tiles, 5 row tiles; producer 0's thread 0:
+// 6 tile take (counter → rows' offsets), 7 empty waits, 8 the CTA's cycles (entry → exit), 9 CTAs. Printed (and cleared)
+// by moe_test_stages(256 | mask). 12-28 (test_moe_fitq --pf-stages 8192 --skew, D): up 2.7 M cycles a CTA a range =
+// main loop 69 % (its full waits 7 %) + epilogue 29 %; down 2.9 M = loop 70 % (full waits 14 %) + epilogue 21 %;
+// producers wait on empty slots 46 / 56 % of the time — consumer-bound
+#ifdef M5F_MOE_PROF
+#define FQ8P(x) x
+__device__ unsigned long long g_fq8p[2][10];
+// k_fq8t (P4813): consumers 0 tile-queue wait, 1 main loop, 2 its full waits, 3 its waits for the totals free, 4 tiles,
+// 5 row tiles, 11 the end's wait; epilogue warps 6 waits for a tile, 7 busy; producer 0's thread 0: 8 empty waits,
+// 9 the CTA's cycles, 10 CTAs
+__device__ unsigned long long g_fq8tp[2][13];  // (12: full waits in a tile's first 2 blocks)
+__device__ unsigned long long g_fq8tn[2][3][4];  // k_fq8t consumers by the tile's row-tile pairs: loop, full waits, tiles
+#else
+#define FQ8P(x)
+#endif
 // k_fq8's consumer main loop over a tile's nkb blocks (ring position b / ph carried across tiles) for an item of NPR
 // row-tile pairs: per block, warp w's column tile 8 nb + w — row-tile pair 0 takes each k32 step's decode just before
 // its MMAs (the decode under the MMAs), the later pairs reuse the fragments; per row tile 4 mma.m16n8k32 s8 from 0, T =
@@ -1415,14 +1442,16 @@ __device__ __forceinline__ float i2f22(int c) { return __fsub_rn(__int_as_float(
 template <int NPR>
 __device__ __forceinline__ void fq8_loop(int nkb, const unsigned char* smem, uint64_t* full, uint64_t* empty, int& b,
                                          uint32_t& ph, int warp, int lane, const fitq::FLane<kMoeFq3p5>& L,
-                                         float (&tot)[8][2][4]) {
+                                         float (&tot)[8][2][4], unsigned long long& wfull) {
   using namespace fq8;
   using FT = fitq::FTile<kMoeFq3p5>;
   const int g = lane >> 2, mt_ = warp & 1;
   float T[2 * NPR][2][4] = {};
 #pragma unroll 1
   for (int kb = 0; kb < nkb; ++kb) {
+    FQ8P(const long long w0_ = clock64());
     latent::mb_wait(&full[b], ph);
+    FQ8P(wfull += clock64() - w0_);
     const unsigned char* S0 = smem + b * STAGE;
     const uint32_t* sw = reinterpret_cast<const uint32_t*>(S0 + A_ST) + (warp >> 1) * GWD +
                          4 * fitq::FGrp<kMoeFq3p5>::hold(lane);
@@ -1489,6 +1518,8 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
   using namespace fq8;
   constexpr int K2 = kMoeFq3p5;
   extern __shared__ __align__(128) unsigned char smem[];
+  FQ8P(const long long tk0_ = clock64());
+  FQ8P(unsigned long long pacc_[10] = {});
   float* Pe = reinterpret_cast<float*>(smem + O_P);
   int* sra = reinterpret_cast<int*>(smem + O_RA);
   TQ* tq = reinterpret_cast<TQ*>(smem + O_TQ);
@@ -1521,6 +1552,7 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
     uint32_t ph = 0;
     for (int seq = 0;; ++seq) {
       const int s = seq & 1;
+      FQ8P(const long long pa0_ = clock64());
       if (pt == 0) {  // take a tile, decode it, hand it over (slot s free: the consumers read tile seq − 2)
         const int k = atomicAdd(ctr, 1);
         TQ q;
@@ -1555,10 +1587,13 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
         sra[pt] = m < 0 ? -1 : UP ? (a.members[m] / kTK) * kT8Row : (m - mr.x) * kD8Row;
       }
       latent::bar_sync(2, NP);  // the rows' offsets
+      FQ8P(pacc_[6] += clock64() - pa0_);
       const uint32_t* wb = (UP ? a.w1 + x.x : a.w2 + x.y) + size_t(nb * 4) * GWD;  // the column block's 4 pairs
       const size_t kStride = size_t((UP ? ne : kLat) / 32) * GWD;                  // words of a group row
       for (int kb = 0; kb < nkb; ++kb, ++kbg) {
+        FQ8P(const long long pe0_ = clock64());
         if (kbg >= ST) latent::mb_wait(&empty[b], ph);
+        FQ8P(pacc_[7] += clock64() - pe0_);
         uint32_t* sw = reinterpret_cast<uint32_t*>(smem + b * STAGE + A_ST);
         for (int u = pt; u < 4 * GWD; u += NP) {  // 4 group rows × 112 pieces of 16 B
           const int q = u / GWD, p = u - q * GWD;
@@ -1585,6 +1620,12 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
       }
     }
     cp_wait<0>();
+#ifdef M5F_MOE_PROF
+    if (pt == 0) {
+      atomicAdd(&g_fq8p[UP][6], pacc_[6]), atomicAdd(&g_fq8p[UP][7], pacc_[7]);
+      atomicAdd(&g_fq8p[UP][8], (unsigned long long)(clock64() - tk0_)), atomicAdd(&g_fq8p[UP][9], 1ull);
+    }
+#endif
     return;
   }
   // ================= consumers =================
@@ -1594,9 +1635,12 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
   constexpr float c8 = fitq::c8<K2>();
   int b = 0;
   uint32_t ph = 0;
+  unsigned long long wfull = 0;  // (M5F_MOE_PROF only)
   for (int seq = 0;; ++seq) {
     const int s = seq & 1;
+    FQ8P(const long long ct0_ = clock64());
     latent::mb_wait(&tfull[s], (seq >> 1) & 1);
+    FQ8P(pacc_[0] += clock64() - ct0_);
     const TQ q = tq[s];
     __syncwarp();
     if (lane == 0) latent::mb_arrive(&tempty[s]);
@@ -1629,12 +1673,17 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
       }
     }
     float tot[8][2][4] = {};
+    FQ8P(const long long cl0_ = clock64());
     switch ((nm + 1) >> 1) {  // the item's row-tile pairs: the block's code without branches
-      case 1: fq8_loop<1>(nkb, smem, full, empty, b, ph, warp, lane, L, tot); break;
-      case 2: fq8_loop<2>(nkb, smem, full, empty, b, ph, warp, lane, L, tot); break;
-      case 3: fq8_loop<3>(nkb, smem, full, empty, b, ph, warp, lane, L, tot); break;
-      default: fq8_loop<4>(nkb, smem, full, empty, b, ph, warp, lane, L, tot); break;
+      case 1: fq8_loop<1>(nkb, smem, full, empty, b, ph, warp, lane, L, tot, wfull); break;
+      case 2: fq8_loop<2>(nkb, smem, full, empty, b, ph, warp, lane, L, tot, wfull); break;
+      case 3: fq8_loop<3>(nkb, smem, full, empty, b, ph, warp, lane, L, tot, wfull); break;
+      default: fq8_loop<4>(nkb, smem, full, empty, b, ph, warp, lane, L, tot, wfull); break;
     }
+    FQ8P(const long long ce0_ = clock64());
+    FQ8P(pacc_[1] += ce0_ - cl0_);
+    FQ8P(pacc_[4] += 1);
+    FQ8P(pacc_[5] += nm);
     // ---- epilogue: (down) the rows' S, then slabs of 32 rows — a warp's 4 rows of a slab at once (independent chains)
     if constexpr (!UP) {  // S of row warp + 8 l: k_q8's butterfly over the row's c (blocks past n_e +0) → lane l's es
 #pragma unroll
@@ -1728,7 +1777,566 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
         }
       }
     }
+    FQ8P(pacc_[3] += clock64() - ce0_);
   }
+#ifdef M5F_MOE_PROF
+  pacc_[2] = wfull;
+  if (lane == 0)
+    for (int k = 0; k < 6; ++k) atomicAdd(&g_fq8p[UP][k], pacc_[k]);
+#endif
+  pdl_trigger();
+}
+
+// ---- P4813 moe_fq8_ts: k_fq8 with the totals in shared memory and an epilogue warpgroup (12-28, results/runs/
+// 2026-12-28-m5f-exp design.md) ----------------------------------------------------------------------------------------
+// k_fq8's tiles (tl / the down's (item, 128 of the 1536), the launch's counter, P2985's window), its chains and its
+// epilogue operations, arranged so the epilogue runs beside the next tile's main loop (k_fq8: the up's epilogue 29 %,
+// the down's 21 % of their cycles with the tensor pipe idle):
+//   consumers (8 warps, column tile 8 nb + w as k_fq8) hold only T, the K1024 split's chain; at a split's end they add
+//            it into the tile's totals in shared memory (128 × 128 fp32, XOR-swizzled), the first split as +0 + T
+//            (k_fq8's __fadd_rn from +0); at the tile's end they hand the totals over and take the next tile, waiting
+//            for the buffer only at that tile's first split end
+//   epilogue (4 warps) k_fq8's epilogue rows from the totals (8 lanes a row, 16 columns a lane: v = fma(−c8, S, v),
+//            · f, fwht16x8, the act, fwht16x8, fp16, quant8x16 → xd; the down's S by k_q8's butterfly, → y)
+//   producers (4 warps) a tile manager warp: k_fq8's tile take one tile ahead (the tile, its rows' operand offsets,
+//            its first 2 blocks requested into L2), and 3 copier warps: the copies in stages of k32 (the rows' 32 B, one
+//            group row of the column block's 4 pairs), the block scales in a 2-entry ring with the block's first
+//            stage, block kb + 2's weights and rows requested into L2 (P4812's lines)
+// The main loop a k32 stage: the 2 tiles' decode, then per row tile one ldmatrix and 2 MMAs into the block's int sums
+// (4 · NPR independent MMAs a stage); the block's last stage: T = fma(fl(acc), s, T). Same int sums (exact), same T /
+// total chains, same epilogue operations on the same values: same bits as k_fq8.
+// P4814 moe_fq8_res (with P4813): the grid leaves one SM free (P4798's reason: the prefill lanes' collectives).
+// 12-28 (results/runs/2026-12-28-m5f-exp): unit up 6.53 → 5.66, down 7.03 → 6.49 ms (test_moe_fitq --pf-stages 8192
+// --skew, k_fq8's arm in the same run, unit7); C–D pf_timeline 8192-row chunk @0: moe.experts 921 → 863 ms (848 at 48
+// SMs), chunk 2,770 → 2,685. What holds it (phase profile, prof_moe_fq8.py unit8): the consumers' full waits (up 15 %,
+// down 21 % of their loop — the totals' 64 KB leave a ring of 1.25 blocks) and the 4 sub-partitions' issue, shared by
+// the consumers' decode and T, the copiers and the epilogue warp (a 1-row-tile-pair tile ~32 K cycles vs 47 K at 4
+// pairs: a fixed ~500 cycles a k32 stage). Measured, not kept: L2 requests 3 blocks ahead (slower), the decode one stage
+// ahead of the MMAs (no change).
+namespace fq8t {
+constexpr int NC = 256, NE = 128, NP = 128, NTH = NC + NE + NP, RC = 184, RE = 96, RP = 48, ST = 5, R = kRowsF2;
+constexpr int GWD = fq8::GWD;
+constexpr int A_ST = R * 32, W_ST = 4 * GWD * 4, STAGE = A_ST + W_ST, RING = ST * STAGE;  // a k32 stage
+constexpr int NPC = NP - 32;  // copier threads (producer warps 0 … 2; warp 3 the tile manager)
+struct MQ {                   // a tile the manager prepared for the copiers: the tile, its rows' operand offsets
+  fq8::TQ q;
+  int ra[R];
+};
+constexpr int O_S = RING, O_ACC = O_S + 2 * R * 4, O_TQ = O_ACC + R * 128 * 4, O_ET = O_TQ + 2 * 48,
+              O_MQ = O_ET + 48, O_MT = O_MQ + 2 * int(sizeof(MQ)), O_BAR = O_MT + R * 8;
+// barriers: full / empty [ST], tile full / empty [2] (consumers), totals full / empty, manager full / empty [2]
+constexpr int SMEM = O_BAR + (2 * ST + 10) * 8;
+static_assert(STAGE % 16 == 0 && O_ACC % 16 == 0 && O_TQ % 16 == 0 && O_MQ % 16 == 0 && sizeof(MQ) % 16 == 0 &&
+                  O_BAR % 8 == 0 && SMEM + 1024 <= kSmemBlock && 2 * RC + RE + RP == 4 * ((65536 / NTH) / 8 * 8) &&
+                  W_ST / 16 <= 2 * NPC && R <= 2 * NPC && 2 * R <= 3 * NPC && R == 4 * 32,
+              "k_fq8t layout");
+// the float index of (row r, column c) in the totals: 16-byte chunk ch of the row at ch ^ (ch / 4 % 8) ^ 2 (r % 4) —
+// the consumers' float2 stores (rows g, chunks 4 w + 2 h + t / 2) and the epilogue's float4 reads (a row's chunks
+// 4 p8 + q) each on distinct bank groups
+__device__ __forceinline__ int acc_at(int r, int c) {
+  const int ch = c >> 2;
+  return r * 128 + ((ch ^ ((ch >> 2) & 7) ^ ((r & 3) << 1)) << 2) + (c & 3);
+}
+__device__ __forceinline__ void l2pf(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
+constexpr int kPfD = 2;
+// d (s32) = A · B + cq (a register quad kept across the loop): the block's int sums start at 1.5 · 2^23 (i2f22's bits)
+// instead of 0 — d then holds i2f22's float bits of the sum (|Σ| < 2^22), and no zero quad is made a chain
+__device__ __forceinline__ void mma8_c(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const int (&cq)[4]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(cq[0]), "r"(cq[1]), "r"(cq[2]), "r"(cq[3]));
+}
+// fwht16x8 with each cross-lane butterfly as one fma by ±1 (fma(v, −1, o) = fl(o − v), fma(v, 1, o) = fl(v + o): the
+// same values as fwht16x8's subtract / add, signed zeros included)
+__device__ __forceinline__ void fwht16x8f(float (&v)[16], int p) {
+#pragma unroll
+  for (int st = 1; st < 16; st <<= 1)
+#pragma unroll
+    for (int e = 0; e < 16; ++e)
+      if (!(e & st)) {
+        const float lo = v[e], hi = v[e + st];
+        v[e] = __fadd_rn(lo, hi), v[e + st] = __fsub_rn(lo, hi);
+      }
+#pragma unroll
+  for (int mk = 1; mk < 8; mk <<= 1) {
+    const float sg = (p & mk) ? -1.0f : 1.0f;
+#pragma unroll
+    for (int e = 0; e < 16; ++e) v[e] = __fmaf_rn(v[e], sg, __shfl_xor_sync(0xffffffffu, v[e], mk));
+  }
+}
+// an fp16 ±1 (fitq_signs) as fp32 ±1 (the sign bit) and as ±kHad: fl(fl(v · kHad) · σ) = fl(v · σ kHad) (σ = ±1)
+__device__ __forceinline__ float sg1f(uint32_t h) { return __int_as_float(0x3f800000u | ((h & 0x8000u) << 16)); }
+__device__ __forceinline__ float sgkf(uint32_t h) { return __int_as_float(__float_as_int(kHad) | ((h & 0x8000u) << 16)); }
+// half e of 16 fp16 values held as two uint4 (its 16 bits)
+__device__ __forceinline__ uint32_t hbits(const uint4 (&h)[2], int e) {
+  const uint4 q = h[e >> 3];
+  const uint32_t w = (e & 7) < 2 ? q.x : (e & 7) < 4 ? q.y : (e & 7) < 6 ? q.z : q.w;
+  return (e & 1) ? w >> 16 : w & 0xffffu;
+}  // the blocks ahead a copier requests into L2 (it runs ≤ 1.25 blocks ahead of the consumers)
+}  // namespace fq8t
+
+// k_fq8t's consumer main loop over a tile's nkb blocks (k32 stages; ring position b / ph and the block count gb carried
+// across tiles) for an item of NPR row-tile pairs, the split ends into the totals (ntd: tiles handed to the epilogue
+// before this one — the first split end waits for the last of them to be done)
+template <int NPR>
+__device__ __forceinline__ void fq8t_loop(int nkb, unsigned char* smem, uint64_t* full, uint64_t* empty,
+                                          uint64_t* aempty, int& b, uint32_t& ph, int& gb, int ntd, int warp, int lane,
+                                          const fitq::FLane<kMoeFq3p5>& L, unsigned long long& wfull,
+                                          unsigned long long& waem, unsigned long long& wfst) {
+  using namespace fq8t;
+  using FT = fitq::FTile<kMoeFq3p5>;
+  const int g = lane >> 2, t = lane & 3, mt_ = warp & 1;
+  float* acc = reinterpret_cast<float*>(smem + O_ACC);
+  const int wo = ((warp >> 1) * GWD + 4 * fitq::FGrp<kMoeFq3p5>::hold(lane)) * 4;  // the lane's words of its pair
+  float T[2 * NPR][2][4] = {};
+  int c[2 * NPR][2][4];
+  int cq[4];  // 1.5 · 2^23 a lane (opaque: kept as one quad)
+#pragma unroll
+  for (int i = 0; i < 4; ++i) asm volatile("mov.b32 %0, 0x4B400000;\n" : "=r"(cq[i]));
+  bool first = true;
+#pragma unroll 1
+  for (int kb = 0; kb < nkb; ++kb) {
+#pragma unroll
+    for (int qq = 0; qq < 4; ++qq) {
+      FQ8P(const long long w0_ = clock64());
+      latent::mb_wait(&full[b], ph);
+      FQ8P(const long long w1_ = clock64() - w0_);
+      FQ8P(wfull += w1_);
+      FQ8P(if (kb < 2) wfst += w1_);
+      const unsigned char* S0 = smem + b * STAGE;
+      const uint4 w = *reinterpret_cast<const uint4*>(S0 + A_ST + wo);
+      uint32_t B0, B1, B2, B3;  // tile (0, mt_) | (1, mt_) of output g, then of g + 8 (k_a8's)
+      {
+        const uint32_t w0[1] = {mt_ ? w.y : w.x}, w1[1] = {mt_ ? w.w : w.z};
+        FT::frag8(w0, L, B0, B2);
+        FT::frag8(w1, L, B1, B3);
+      }
+      const uint32_t b0[2] = {B0, B1}, b1[2] = {B2, B3};
+#pragma unroll
+      for (int mt = 0; mt < 2 * NPR; ++mt) {
+        const int r = mt * 16 + (lane & 15), ch = lane >> 4;
+        uint32_t af[4];
+        ldsm4(af, reinterpret_cast<const half*>(S0 + r * 32 + ((ch ^ ((r >> 2) & 1)) << 4)));
+        if (qq == 0) mma8_c(c[mt][0], af, b0, cq), mma8_c(c[mt][1], af, b1, cq);
+        else exl3::mma8(c[mt][0], af, b0), exl3::mma8(c[mt][1], af, b1);
+      }
+      if (qq == 3) {  // the block's int sums done: T = fma(fl(acc), s, T) (k_a8's chains; c = i2f22's bits)
+        const float* sS = reinterpret_cast<const float*>(smem + O_S) + (gb & 1) * R;
+#pragma unroll
+        for (int mt = 0; mt < 2 * NPR; ++mt) {
+          const float s0 = sS[mt * 16 + g], s1 = sS[mt * 16 + g + 8];
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            T[mt][h][0] = __fmaf_rn(__fsub_rn(__int_as_float(c[mt][h][0]), 12582912.0f), s0, T[mt][h][0]);
+            T[mt][h][1] = __fmaf_rn(__fsub_rn(__int_as_float(c[mt][h][1]), 12582912.0f), s0, T[mt][h][1]);
+            T[mt][h][2] = __fmaf_rn(__fsub_rn(__int_as_float(c[mt][h][2]), 12582912.0f), s1, T[mt][h][2]);
+            T[mt][h][3] = __fmaf_rn(__fsub_rn(__int_as_float(c[mt][h][3]), 12582912.0f), s1, T[mt][h][3]);
+          }
+        }
+      }
+      __syncwarp();
+      if (lane == 0) latent::mb_arrive(&empty[b]);
+      if (++b == ST) b = 0, ph ^= 1u;
+    }
+    ++gb;
+    if ((kb & 7) == 7 || kb + 1 == nkb) {  // a K1024 split ends: total += T (the first: +0 + T), T = +0
+      FQ8P(const long long a0_ = clock64());
+      if (first && ntd > 0) latent::mb_wait(aempty, uint32_t((ntd - 1) & 1));
+      FQ8P(waem += clock64() - a0_);
+#pragma unroll
+      for (int mt = 0; mt < 2 * NPR; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int cc = warp * 16 + h * 8 + 2 * t, r0 = mt * 16 + g;
+          float2* p0 = reinterpret_cast<float2*>(acc + acc_at(r0, cc));
+          float2* p1 = reinterpret_cast<float2*>(acc + acc_at(r0 + 8, cc));
+          const float2 o0 = first ? make_float2(0.f, 0.f) : *p0, o1 = first ? make_float2(0.f, 0.f) : *p1;
+          *p0 = make_float2(__fadd_rn(o0.x, T[mt][h][0]), __fadd_rn(o0.y, T[mt][h][1]));
+          *p1 = make_float2(__fadd_rn(o1.x, T[mt][h][2]), __fadd_rn(o1.y, T[mt][h][3]));
+#pragma unroll
+          for (int e = 0; e < 4; ++e) T[mt][h][e] = 0.f;
+        }
+      first = false;
+    }
+  }
+}
+
+template <bool UP>
+__global__ void __launch_bounds__(fq8t::NTH, 1) k_fq8t(const ExpArgs a, const int2 mr, const int* __restrict__ rw,
+                                                       int j, const int* __restrict__ toff, const int* __restrict__ tl,
+                                                       int* __restrict__ ctr) {
+  using namespace fq8t;
+  using fq8::TQ;
+  constexpr int K2 = kMoeFq3p5;
+  extern __shared__ __align__(128) unsigned char smem[];
+  FQ8P(const long long tk0_ = clock64());
+  FQ8P(unsigned long long pacc_[13] = {});
+  TQ* tq = reinterpret_cast<TQ*>(smem + O_TQ);
+  TQ* et = reinterpret_cast<TQ*>(smem + O_ET);  // the tile whose totals the epilogue takes (t −1: no more)
+  MQ* mq = reinterpret_cast<MQ*>(smem + O_MQ);
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + O_BAR);
+  uint64_t* empty = full + ST;
+  uint64_t* tfull = empty + ST;
+  uint64_t* tempty = tfull + 2;
+  uint64_t* afull = tempty + 2;
+  uint64_t* aempty = afull + 1;
+  uint64_t* mfull = aempty + 1;
+  uint64_t* mempty = mfull + 2;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const uint8_t* x8 = reinterpret_cast<const uint8_t*>(a.xh);
+  uint8_t* d8 = reinterpret_cast<uint8_t*>(a.xd);
+  if (tid == 0) {
+#pragma unroll
+    for (int b = 0; b < ST; ++b) latent::mb_init(&full[b], NPC), latent::mb_init(&empty[b], NC / 32);
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      latent::mb_init(&tfull[s], 1), latent::mb_init(&tempty[s], NC / 32);
+      latent::mb_init(&mfull[s], 1), latent::mb_init(&mempty[s], NPC / 32);
+    }
+    latent::mb_init(afull, NC / 32), latent::mb_init(aempty, NE / 32);
+    latent::mb_fence_init();
+  }
+  __syncthreads();
+  pdl_wait();
+  if (warp >= (NC + NE) / 32) {  // ================= producers =================
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(RP));
+    const int pt = tid - NC - NE;
+    const uint8_t* src = UP ? x8 : d8;
+    if (pt >= NPC) {  // ---- the tile manager (one warp): k_fq8's tile take one tile ahead of the copiers — the tile, its
+      // rows' operand offsets (lane: rows 4 lane … 4 lane + 3), its first 2 blocks' weights and rows requested into L2 —
+      // so a tile's first copies need no chain of dependent loads; it hands each tile to the consumers too (tq, in order)
+      const int ni = a.info[0];
+      const int i0 = rw ? rw[j] : 0, i1 = rw ? min(rw[j + 1] + 1, ni) : ni;
+      const int t0 = UP ? toff[i0] : i0 * (kLat / 128), t1 = UP ? toff[i1] : i1 * (kLat / 128);
+      for (int seq = 0;; ++seq) {
+        const int s = seq & 1;
+        if (seq >= 2) latent::mb_wait(&mempty[s], ((seq >> 1) & 1) ^ 1);  // the copiers done with tile seq − 2
+        if (lane == 0) {
+          const int k = atomicAdd(ctr, 1);
+          TQ q;
+          q.t = t0 + k < t1 ? t0 + k : -1;
+          if (q.t >= 0) {
+            int i;
+            if (UP) {
+              const int v = tl[q.t];
+              i = v & 0xffff, q.nb = v >> 16;
+            } else {
+              i = q.t / (kLat / 128), q.nb = q.t - i * (kLat / 128);
+            }
+            q.it = a.items[i];
+            q.x = a.et[q.it.x];
+            if (q.it.y + q.it.z <= mr.x || q.it.y >= mr.y) q.it.z = 0;  // (a window's end item outside the range)
+          }
+          mq[s].q = q;
+          if (seq >= 2) latent::mb_wait(&tempty[s], ((seq >> 1) & 1) ^ 1);  // the consumers read tile seq − 2
+          tq[s] = q;
+          latent::mb_arrive(&tfull[s]);  // (release: the slot's stores before it)
+        }
+        __syncwarp();
+        const TQ q = mq[s].q;
+        if (q.t >= 0 && q.it.z) {
+          const int ne = ent_n(q.x);
+#pragma unroll
+          for (int rr = 0; rr < 4; ++rr) {
+            const int r = 4 * lane + rr;
+            int m = r < q.it.z ? q.it.y + r : -1;
+            if (m < mr.x || m >= mr.y) m = -1;
+            const int o = m < 0 ? -1 : UP ? (a.members[m] / kTK) * kT8Row : (m - mr.x) * kD8Row;
+            mq[s].ra[r] = o;
+            if (o >= 0) {  // the row's blocks 0, 1 (256 bytes; the up's token rows 1600 B apart: 3 lines)
+              l2pf(src + o), l2pf(src + o + 128);
+              if constexpr (UP) l2pf(src + o + 255);
+            }
+          }
+          const uint32_t* wb = (UP ? a.w1 + q.x.x : a.w2 + q.x.y) + size_t(q.nb * 4) * GWD;
+          const size_t kStride = size_t((UP ? ne : kLat) / 32) * GWD;
+          for (int u = lane; u < 120; u += 32) {  // blocks 0, 1's weights: 8 group rows × 15 lines
+            const int qr = u / 15, ln = u - qr * 15;
+            const uintptr_t g0 = reinterpret_cast<uintptr_t>(wb + size_t(qr) * kStride);
+            l2pf(reinterpret_cast<const void*>((g0 & ~uintptr_t(127)) + 128 * uintptr_t(ln)));
+          }
+        }
+        __syncwarp();
+        if (lane == 0) latent::mb_arrive(&mfull[s]);  // (release: the entry's stores before it)
+        if (q.t < 0) break;
+      }
+      return;
+    }
+    // ---- copiers (3 warps): the tile's blocks in k32 stages through the ring
+    const int so = UP ? kT8S : kD8S;
+    int b = 0, kbg = 0, gb = 0;
+    uint32_t ph = 0;
+    for (int seq = 0;; ++seq) {
+      const int s = seq & 1;
+      latent::mb_wait(&mfull[s], uint32_t((seq >> 1) & 1));
+      const TQ q = mq[s].q;
+      if (q.t < 0) break;
+      if (q.it.z) {
+        const int* sra = mq[s].ra;
+        const int nb = q.nb, ne = ent_n(q.x), nkb = (UP ? kLat : ne) / 128, nm = (q.it.z + 15) >> 4;
+        const uint32_t* wb = (UP ? a.w1 + q.x.x : a.w2 + q.x.y) + size_t(nb * 4) * GWD;  // the column block's 4 pairs
+        const size_t kStride = size_t((UP ? ne : kLat) / 32) * GWD;                      // words of a group row
+        // this thread's pieces of every stage, made once a tile: A pieces u = pt + NPC i (row u / 2, 16 B half u % 2;
+        // rows < 16 nm only, no member: zeros), the rows' scales (rows pt, pt + NPC), the weights' pieces (u < 112)
+        const uint8_t* pa[3];
+        uint32_t da[3];
+        int fa[3];  // 0: none, 1: copy, 2: zeros
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+          const int u = pt + NPC * i, r = u >> 1, pp = u & 1;
+          const int o = u < 2 * R && r < 16 * nm ? sra[r] : -2;
+          fa[i] = o == -2 ? 0 : o < 0 ? 2 : 1;
+          pa[i] = src + (o < 0 ? 0 : o) + pp * 16;
+          da[i] = uint32_t(r * 32 + ((pp ^ ((r >> 2) & 1)) << 4));
+        }
+        const uint8_t* ps[2];
+        int fs[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = pt + NPC * i;
+          const int o = r < R ? sra[r] : -2;
+          fs[i] = o == -2 ? 0 : o < 0 ? 2 : 1;
+          ps[i] = src + (o < 0 ? 0 : o + so);
+        }
+        const bool b1 = pt + NPC < W_ST / 16;
+        for (int kb = 0; kb < nkb; ++kb, ++gb) {
+          if (kb + kPfD < nkb) {  // block kb + kPfD's weights and rows into L2 now (P4812's lines)
+            const int kp = kb + kPfD;
+            if (pt < 60) {  // the 4 group rows' 1792 contiguous bytes each: 15 lines from the line holding the first
+              const int qr = pt / 15, ln = pt - qr * 15;
+              const uintptr_t g0 = reinterpret_cast<uintptr_t>(wb + size_t(4 * kp + qr) * kStride);
+              l2pf(reinterpret_cast<const void*>((g0 & ~uintptr_t(127)) + 128 * uintptr_t(ln)));
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i)  // the rows' 128 bytes of block kb + kPfD (rows pt, pt + NPC)
+              if (fs[i] == 1 && pt + NPC * i < 16 * nm) {
+                const uint8_t* rp = ps[i] - so + kp * 128;
+                l2pf(rp);
+                if constexpr (UP) l2pf(rp + 127);
+              }
+          }
+          const uint32_t* wk = wb + size_t(4 * kb) * kStride + pt * 4;
+#pragma unroll 1
+          for (int qq = 0; qq < 4; ++qq, ++kbg) {
+            FQ8P(const long long pe0_ = clock64());
+            if (kbg >= ST) latent::mb_wait(&empty[b], ph);
+            FQ8P(pacc_[8] += clock64() - pe0_);
+            unsigned char* sb = smem + b * STAGE;
+            const uint32_t* wq = wk + size_t(qq) * kStride;  // group row 4 kb + qq of the 4 pairs: 112 pieces of 16 B
+            cp16(sb + A_ST + pt * 16, wq, true);
+            if (b1) cp16(sb + A_ST + (pt + NPC) * 16, wq + NPC * 4, true);
+            const int ko = kb * 128 + qq * 32;
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+              if (fa[i]) cp16(sb + da[i], pa[i] + ko, fa[i] == 1);
+            if (qq == 0) {  // the block's scales (entry gb % 2: block gb − 2 is consumed — its last stage waited above)
+#pragma unroll
+              for (int i = 0; i < 2; ++i)
+                if (fs[i]) fq8::cp4(smem + O_S + (gb & 1) * R * 4 + (pt + NPC * i) * 4, ps[i] + 4 * kb, fs[i] == 1);
+            }
+            latent::cp_arrive(&full[b]);
+            if (++b == ST) {
+              b = 0;
+              if (kbg >= 2 * ST - 1) ph ^= 1u;
+            }
+          }
+        }
+      }
+      __syncwarp();
+      if (lane == 0) latent::mb_arrive(&mempty[s]);  // (the entry's reads done)
+    }
+    cp_wait<0>();
+#ifdef M5F_MOE_PROF
+    if (pt == 0) {
+      atomicAdd(&g_fq8tp[UP][8], pacc_[8]);
+      atomicAdd(&g_fq8tp[UP][9], (unsigned long long)(clock64() - tk0_)), atomicAdd(&g_fq8tp[UP][10], 1ull);
+    }
+#endif
+    return;
+  }
+  if (warp >= NC / 32) {  // ================= epilogue =================
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(RE));
+    const int ew = warp - NC / 32, k8 = lane >> 3, p8 = lane & 7;
+    constexpr float c8 = fitq::c8<K2>();
+    const float* acc = reinterpret_cast<const float*>(smem + O_ACC);
+    int2* mt = reinterpret_cast<int2*>(smem + O_MT);  // a tile's rows: pair (−1: no member), S (fp32 bits)
+    const int et_ = tid - NC;                         // (0 … 127: the row this thread prepares)
+    for (int n = 0;; ++n) {
+      FQ8P(const long long e0_ = clock64());
+      latent::mb_wait(afull, uint32_t(n & 1));
+      FQ8P(const long long e1_ = clock64());
+      FQ8P(pacc_[6] += e1_ - e0_);
+      const TQ q = *et;
+      if (q.t < 0) break;
+      const int4 it = q.it;
+      const int nb = q.nb, ne = ent_n(q.x), nkb = (UP ? kLat : ne) / 128, col = nb * 128;
+      // the column block's constants for the lane's 16 columns col + 16 p8 …: f (fp32), σ_out1 / σ_in2 or σ_out2
+      // (k1: ±kHad of σ_out1 (up) or σ_out2 (down); k2: ±1 of σ_in2 (up))
+      float f[16], k1[16], k2[UP ? 16 : 1];
+      {
+        const float* fp = (UP ? a.f1 + q.x.w : a.f2 + size_t(it.x) * kLat) + col + 16 * p8;
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) {
+          const float4 fv = *reinterpret_cast<const float4*>(fp + 4 * qd);
+          f[4 * qd] = fv.x, f[4 * qd + 1] = fv.y, f[4 * qd + 2] = fv.z, f[4 * qd + 3] = fv.w;
+        }
+        uint4 s1[2], s2[2];
+        const half* sp = UP ? a.suh2 + q.x.w + col + 16 * p8 : a.svh2 + size_t(it.x) * kLat + col + 16 * p8;
+        s2[0] = *reinterpret_cast<const uint4*>(sp), s2[1] = *reinterpret_cast<const uint4*>(sp + 8);
+        if constexpr (UP) {
+          const half* sq = a.svh1 + q.x.w + col + 16 * p8;
+          s1[0] = *reinterpret_cast<const uint4*>(sq), s1[1] = *reinterpret_cast<const uint4*>(sq + 8);
+#pragma unroll
+          for (int e = 0; e < 16; ++e) k1[e] = sgkf(hbits(s1, e)), k2[e] = sg1f(hbits(s2, e));
+        } else {
+#pragma unroll
+          for (int e = 0; e < 16; ++e) k1[e] = sgkf(hbits(s2, e));
+        }
+      }
+      {  // row et_'s member pair and S, once a tile (the passes below read them here)
+        int m = et_ < it.z ? it.y + et_ : -1;
+        if (m < mr.x || m >= mr.y) m = -1;
+        const int pr = m >= 0 ? a.members[m] : -1;
+        float S = 0.f;
+        if constexpr (UP) {
+          if (m >= 0) S = *reinterpret_cast<const float*>(x8 + size_t(pr / kTK) * kT8Row + kT8SS);
+        } else if (m >= 0) {  // k_q8's butterfly over the row's c (lane j block j; past n_e +0): every lane's value is
+          // the pairwise tree of the 32 (v_i + v_(i xor d), d = 1, 2, … 16; fp32 add commutes) — summed here alike
+          float v[32];
+          const float4* cp = reinterpret_cast<const float4*>(d8 + size_t(m - mr.x) * kD8Row + kD8C);
+#pragma unroll
+          for (int jj = 0; jj < 8; ++jj) {
+            const float4 c4 = 4 * jj < nkb ? cp[jj] : make_float4(0.f, 0.f, 0.f, 0.f);
+            v[4 * jj] = c4.x, v[4 * jj + 1] = c4.y, v[4 * jj + 2] = c4.z, v[4 * jj + 3] = c4.w;
+          }
+#pragma unroll
+          for (int jj = 0; jj < 32; ++jj)
+            if (jj >= nkb) v[jj] = 0.f;
+#pragma unroll
+          for (int d = 1; d < 32; d <<= 1)
+#pragma unroll
+            for (int i = 0; i < 32; i += 2 * d) v[i] = __fadd_rn(v[i], v[i + d]);
+          S = v[0];
+        }
+        mt[et_] = make_int2(pr, __float_as_int(S));
+      }
+      latent::bar_sync(3, NE);  // the tile's rows (every epilogue thread: its last tile's passes are done)
+      // rows r0 + 4 ew + k: lanes 8 k … 8 k + 7 (row without a member: computed, not stored)
+      for (int r0 = 0; r0 < it.z; r0 += 16) {
+        const int row = r0 + 4 * ew + k8;
+        const int2 md = mt[row];
+        const int pr = md.x, m = pr >= 0 ? it.y + row : -1;
+        const float S = __int_as_float(md.y);
+        float v[16];
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) {
+          const float4 qv = *reinterpret_cast<const float4*>(acc + acc_at(row, 16 * p8 + 4 * qd));
+          v[4 * qd] = __fmaf_rn(-c8, S, qv.x), v[4 * qd + 1] = __fmaf_rn(-c8, S, qv.y);
+          v[4 * qd + 2] = __fmaf_rn(-c8, S, qv.z), v[4 * qd + 3] = __fmaf_rn(-c8, S, qv.w);
+        }
+#pragma unroll
+        for (int e = 0; e < 16; ++e) v[e] = __fmul_rn(v[e], f[e]);
+        fwht16x8f(v, p8);
+        if constexpr (UP) {
+#pragma unroll
+          for (int e = 0; e < 16; ++e) v[e] = __fmul_rn(act_crelu2(__fmul_rn(v[e], k1[e])), k2[e]);
+          fwht16x8f(v, p8);
+          float xq[16];
+#pragma unroll
+          for (int e = 0; e < 16; e += 2) {  // fp16(v · 2^-3.5) — the A16 xd row's values (pack_h4)
+            const float2 hf = __half22float2(__floats2half2_rn(__fmul_rn(v[e], kHad), __fmul_rn(v[e + 1], kHad)));
+            xq[e] = hf.x, xq[e + 1] = hf.y;
+          }
+          float sc;
+          int sa;
+          const uint4 qb = quant8x16(xq, sc, sa);
+          if (m >= 0) {
+            uint8_t* rowp = d8 + size_t(m - mr.x) * kD8Row;
+            *reinterpret_cast<uint4*>(rowp + nb * 128 + 16 * p8) = qb;
+            if (p8 == 0) {
+              reinterpret_cast<float*>(rowp + kD8S)[nb] = sc;
+              reinterpret_cast<float*>(rowp + kD8C)[nb] = __fmaf_rn(sc, float(sa), 0.f);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < 16; ++e) v[e] = __fmul_rn(v[e], k1[e]);
+          if (m >= 0) {
+            float* yr = a.y + size_t(pr) * kLat + col + 16 * p8;
+#pragma unroll
+            for (int qd = 0; qd < 4; ++qd)
+              *reinterpret_cast<float4*>(yr + 4 * qd) =
+                  make_float4(v[4 * qd], v[4 * qd + 1], v[4 * qd + 2], v[4 * qd + 3]);
+          }
+        }
+      }
+      __syncwarp();
+      if (lane == 0) latent::mb_arrive(aempty);  // (release: the warp's reads of the totals and the slot before it)
+      FQ8P(pacc_[7] += clock64() - e1_);
+    }
+#ifdef M5F_MOE_PROF
+    if (lane == 0) atomicAdd(&g_fq8tp[UP][6], pacc_[6]), atomicAdd(&g_fq8tp[UP][7], pacc_[7]);
+#endif
+    pdl_trigger();
+    return;
+  }
+  // ================= consumers =================
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(RC));
+  const fitq::FLane<K2> L(lane);
+  int b = 0, gb = 0, ntd = 0;
+  uint32_t ph = 0;
+  unsigned long long wfull = 0, waem = 0, wfst = 0;  // (M5F_MOE_PROF only)
+  FQ8P(unsigned long long pn_[3][4] = {});
+  for (int seq = 0;; ++seq) {
+    const int s = seq & 1;
+    FQ8P(const long long ct0_ = clock64());
+    latent::mb_wait(&tfull[s], (seq >> 1) & 1);
+    FQ8P(pacc_[0] += clock64() - ct0_);
+    const TQ q = tq[s];
+    __syncwarp();
+    if (lane == 0) latent::mb_arrive(&tempty[s]);
+    if (q.t < 0) break;
+    if (q.it.z == 0) continue;
+    const int ne = ent_n(q.x), nkb = (UP ? kLat : ne) / 128, nm = (q.it.z + 15) >> 4;
+    FQ8P(const long long cl0_ = clock64());
+    FQ8P(const unsigned long long wf0_ = wfull);
+    switch ((nm + 1) >> 1) {  // the item's row-tile pairs: the block's code without branches
+      case 1: fq8t_loop<1>(nkb, smem, full, empty, aempty, b, ph, gb, ntd, warp, lane, L, wfull, waem, wfst); break;
+      case 2: fq8t_loop<2>(nkb, smem, full, empty, aempty, b, ph, gb, ntd, warp, lane, L, wfull, waem, wfst); break;
+      case 3: fq8t_loop<3>(nkb, smem, full, empty, aempty, b, ph, gb, ntd, warp, lane, L, wfull, waem, wfst); break;
+      default: fq8t_loop<4>(nkb, smem, full, empty, aempty, b, ph, gb, ntd, warp, lane, L, wfull, waem, wfst); break;
+    }
+    FQ8P(pacc_[1] += clock64() - cl0_);
+    FQ8P(const int npr_ = min((nm + 1) >> 1, 4) - 1);
+    FQ8P(pn_[0][npr_] += clock64() - cl0_);
+    FQ8P(pn_[1][npr_] += wfull - wf0_);
+    FQ8P(pn_[2][npr_] += 1);
+    FQ8P(pacc_[4] += 1);
+    FQ8P(pacc_[5] += nm);
+    if (tid == 0) *et = q;  // (the epilogue's last tile is done: this tile's first split end waited for it)
+    __syncwarp();
+    if (lane == 0) latent::mb_arrive(afull);  // (release: the warp's totals before it)
+    ++ntd;
+  }
+  // no tiles left: after the epilogue's last tile, the end mark
+  FQ8P(const long long d0_ = clock64());
+  if (ntd > 0) latent::mb_wait(aempty, uint32_t((ntd - 1) & 1));
+  FQ8P(pacc_[11] += clock64() - d0_);
+  if (tid == 0) {
+    TQ d = {};
+    d.t = -1;
+    *et = d;
+  }
+  __syncwarp();
+  if (lane == 0) latent::mb_arrive(afull);
+#ifdef M5F_MOE_PROF
+  pacc_[2] = wfull, pacc_[3] = waem, pacc_[12] = wfst;
+  if (lane == 0)
+    for (int k : {0, 1, 2, 3, 4, 5, 11, 12}) atomicAdd(&g_fq8tp[UP][k], pacc_[k]);
+  if (lane == 0)
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 4; ++k) atomicAdd(&g_fq8tn[UP][i][k], pn_[i][k]);
+#endif
   pdl_trigger();
 }
 
@@ -2051,6 +2659,8 @@ void pfs_attr() {  // P2987's down: 48 KiB dynamic + the static rows is past the
     CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfsSmem));
   for (auto f : {k_fq8<true>, k_fq8<false>})  // (the A8 prompt kind)
     CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, fq8::SMEM));
+  for (auto f : {k_fq8t<true>, k_fq8t<false>})  // (P4813)
+    CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, fq8t::SMEM));
 }
 
 template <class OutT>
@@ -2128,14 +2738,26 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
                                  2 * n);
     CUDA_CHECK(cudaGetLastError());
     const int* rw = win ? sc->rw : nullptr;
+    const bool ts = patch::on(patch::moe_fq8_ts);  // P4813: k_fq8t (P4814: its grid one SM short)
+    const int gt = patch::on(patch::moe_fq8_res) ? std::max(1, g_nsm - 1) : g_nsm;
     for (int j = 0; j < n; ++j) {
       const int2 mr = make_int2(int(long(P) * j / n), int(long(P) * (j + 1) / n));
-      if (sg & 4)
+      if (!(sg & 4)) {
+      } else if (ts) {
+        launch(k_fq8t<true>, dim3(gt), dim3(fq8t::NTH), size_t(fq8t::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
+               (const int*)sc->tl, sc->ctr + 2 * j);
+      } else {
         launch(k_fq8<true>, dim3(g_nsm), dim3(fq8::NTH), size_t(fq8::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
                (const int*)sc->tl, sc->ctr + 2 * j);
-      if (sg & 8)
+      }
+      if (!(sg & 8)) {
+      } else if (ts) {
+        launch(k_fq8t<false>, dim3(gt), dim3(fq8t::NTH), size_t(fq8t::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
+               (const int*)sc->tl, sc->ctr + 2 * j + 1);
+      } else {
         launch(k_fq8<false>, dim3(g_nsm), dim3(fq8::NTH), size_t(fq8::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
                (const int*)sc->tl, sc->ctr + 2 * j + 1);
+      }
     }
   } else if (dec) {  // P ≤ 1280 ≤ xr: one range
     const int2 mr = make_int2(0, P);
@@ -2241,7 +2863,54 @@ __global__ void __launch_bounds__(256) k_count(const uint4* __restrict__ et, con
 }
 }  // namespace
 
-void moe_test_stages(int mask) { g_stages = mask; }
+void moe_test_stages(int mask) {
+#ifdef M5F_MOE_PROF
+  if (mask & 256) {  // (the profiling build: print k_fq8's phase sums since the last print, then clear them)
+    unsigned long long h[2][10];
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpyFromSymbol(h, g_fq8p, sizeof(h)));
+    for (int u = 1; u >= 0; --u) {
+      const double n = double(h[u][9] ? h[u][9] : 1), cw = 8.0 * n;  // consumer sums: 8 warps a CTA
+      std::printf("[fq8prof] %s CTA %.0f cyc · consumers/CTA: tile-wait %.0f · loop %.0f (full-wait %.0f) · epi %.0f · "
+                  "tiles %.0f · row tiles/tile %.2f · producer: take %.0f · empty-wait %.0f\n",
+                  u ? "up  " : "down", h[u][8] / n, h[u][0] / cw, h[u][1] / cw, h[u][2] / cw, h[u][3] / cw, h[u][4] / cw,
+                  double(h[u][5]) / double(h[u][4] ? h[u][4] : 1), h[u][6] / n, h[u][7] / n);
+    }
+    unsigned long long ht[2][13];
+    CUDA_CHECK(cudaMemcpyFromSymbol(ht, g_fq8tp, sizeof(ht)));
+    for (int u = 1; u >= 0; --u) {
+      if (!ht[u][10]) continue;
+      const double n = double(ht[u][10]), cw = 8.0 * n, ew = 4.0 * n;
+      std::printf("[fq8tprof] %s CTA %.0f cyc · consumers/CTA: tile-wait %.0f · loop %.0f (full-wait %.0f [first 2 blocks %.0f], totals-wait "
+                  "%.0f) · end-wait %.0f · tiles %.0f · row tiles/tile %.2f · epilogue/CTA: tile-wait %.0f · busy %.0f · "
+                  "producer: empty-wait %.0f\n",
+                  u ? "up  " : "down", ht[u][9] / n, ht[u][0] / cw, ht[u][1] / cw, ht[u][2] / cw, ht[u][12] / cw, ht[u][3] / cw,
+                  ht[u][11] / cw, ht[u][4] / cw, double(ht[u][5]) / double(ht[u][4] ? ht[u][4] : 1), ht[u][6] / ew,
+                  ht[u][7] / ew, ht[u][8] / n);
+    }
+    unsigned long long hn[2][3][4];
+    CUDA_CHECK(cudaMemcpyFromSymbol(hn, g_fq8tn, sizeof(hn)));
+    for (int u = 1; u >= 0; --u) {
+      if (!ht[u][10]) continue;
+      std::printf("[fq8tprof] %s by row-tile pairs 1 … 4 (consumer warp sums / tiles): ", u ? "up  " : "down");
+      for (int k = 0; k < 4; ++k) {
+        const double tn = double(hn[u][2][k] ? hn[u][2][k] : 1);
+        std::printf("NPR %d: tiles %.0f · loop %.0f · full-wait %.0f a tile%s", k + 1, double(hn[u][2][k]) / 8.0,
+                    hn[u][0][k] / tn, hn[u][1][k] / tn, k < 3 ? " | " : "\n");
+      }
+    }
+    std::fflush(stdout);
+    const unsigned long long z[2][10] = {};
+    const unsigned long long zn[2][3][4] = {};
+    CUDA_CHECK(cudaMemcpyToSymbol(g_fq8tn, zn, sizeof(zn)));
+    CUDA_CHECK(cudaMemcpyToSymbol(g_fq8p, z, sizeof(z)));
+    const unsigned long long zt[2][13] = {};
+    CUDA_CHECK(cudaMemcpyToSymbol(g_fq8tp, zt, sizeof(zt)));
+    mask &= 255;
+  }
+#endif
+  g_stages = mask;
+}
 
 void moe_count_used(const MoeExperts* E, const MoeScratch* sc, unsigned long long* acc, cudaStream_t s) {
   k_count<<<1, 256, 0, s>>>(E->et, sc->items, sc->info, acc);

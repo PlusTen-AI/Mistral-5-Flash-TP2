@@ -46,6 +46,11 @@ struct QLin {
 void qlinear(const QLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws, int ldy = 0);
 void qlinear(const QLin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws, int ldy = 0);
 size_t qws_bytes(const QLin& w, int M);
+// P1413 fitq_relu2c: y = bf16(relu2c(bf16(x · Wᵀ))) in the FITQ A8 prompt GEMM's store (common fitq_linear_relu2c: the
+// same bits as qlinear then glue relu2c) — false = not taken (EXL3, another kind or form, the cache does not take it):
+// nothing launched, the caller runs qlinear + relu2c
+bool qlinear_relu2c(const QLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s, void* ws,
+                    int ldy = 0);
 // several linears of one form as one launch set (exl3_linear_n / fitq_linear_n: each y bitwise its own call's) — false
 // = not taken (mixed forms, or the library declined): the caller runs them one by one
 struct QCall {

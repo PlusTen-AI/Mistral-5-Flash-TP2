@@ -22,9 +22,9 @@ Mistral's own serving code, which does not run on the Spark.
 > stop and ask you. Agents: start there.
 
 <!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, on one pair alone on its machines, the pack with the
-     drafter sidecar (Weights). Prefill: engine 1.0.15, 2026-12-28 (1.0.0's in its own column); decode: engine 1.0.0,
-     2026-12-24 (the decode path is unchanged since). A new version adds its numbers and keeps the earlier ones. -->
-**Engine 1.0.15** (faster prompt reading; the decode path is unchanged, so the decode numbers are 1.0.0's)
+     drafter sidecar (Weights). Prefill: engine 1.0.16, 2026-12-28, --std's prefill cells (1.0.0's in its own column); decode: engine 1.0.0,
+     2026-12-24 (rounds without a copy decode as then). A new version adds its numbers and keeps the earlier ones. -->
+**Engine 1.0.16** (faster prompt reading; rounds without a copy decode exactly as before, so the decode numbers are 1.0.0's)
 
 | Decode (8K context · effort max · T 1.0 · 2,048 tokens) | 1 agent | 4 at once (total) |
 | :--- | ---: | ---: |
@@ -34,10 +34,10 @@ Mistral's own serving code, which does not run on the Spark.
 
 | Prefill (a cold prompt · one request) | tok/s | first token | 1.0.0 · tok/s |
 | :--- | ---: | ---: | ---: |
-| 16K | 2,688 | 7.2 s | 2,664 |
-| 32K | 2,726 | 14.1 s | 2,614 |
-| 64K | **2,799** | 23.3 s | 2,742 |
-| 128K | 2,747 | 47.4 s | 2,662 |
+| 16K | 2,786 | 6.9 s | 2,664 |
+| 32K | 2,826 | 13.6 s | 2,614 |
+| 64K | **2,895** | 22.6 s | 2,742 |
+| 128K | 2,837 | 45.9 s | 2,662 |
 
 **1M context per request · 16 requests at once · a shared KV pool of ≈ 2.2M tokens.**
 
@@ -49,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -60,7 +60,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
   left for a ≈ 2.2M-token KV pool.
 - **Drafting that never changes a reply.** The checkpoint's MTP layer writes up to six drafts a round, as many as its
   confidence and the load are worth, by one rule at every temperature; replies that repeat earlier text get copy
-  drafts. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
+  drafts, also while other requests decode beside them. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
   distribution. Deterministic and batch-invariant.
 - **Built for GB10.** The fork's expert and attention kernels need datacenter GPUs; here every kernel is written for
   the Spark — the pack's decode in registers on 16-bit activations for every generated token, int8 tensor cores for

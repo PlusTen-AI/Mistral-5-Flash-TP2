@@ -17,6 +17,10 @@ Checks (each decides one thing; exit 1 on a failure):
      arithmetic itself is test_fitqd.py's bit check of the same quant8 / chain / epilogue order)
   --time (information): experts µs a call (cudaEvent loop, rank 0) at dec M 4 / 16 and prompt chunk 4096 vs the byte
      floor of the distinct experts' bytes (237 GB/s) and the FLOP floor (103 TFLOPS)
+  --pf-stages R (information): a prompt chunk of R rows, µs by stage (plan + rot / up / down / combine), A16 and A8;
+     --skew routes it from skewed expert weights (the pack's count spread), --ab 'name=0|1,…;…' times A8 patch arms
+     and checks each arm's chunk output bitwise == the defaults' (tests/prof_moe_fq8.py: the same with k_fq8's phase
+     cycles)
   node, dev container:  python3 engine/tests/test_moe_fitq.py --fitq2 <dir with fitq2.py> [--time]"""
 import argparse
 import math
@@ -35,6 +39,12 @@ ap.add_argument("--time", action="store_true")
 ap.add_argument("--log", default="/tmp/build-moe.log")
 ap.add_argument("--pf-stages", type=int, default=0, help="(information) a prompt chunk of this many rows, A16 and A8: "
                 "µs a call with the launches cut after the plan + rot / + up / + down / + combine (moe_test_stages)")
+ap.add_argument("--skew", action="store_true", help="--pf-stages: routing drawn from skewed expert weights (lognormal "
+                "σ 0.8: counts cv ≈ 0.9, as the pack's layers 14 / 60 measured 0.75 / 1.04) instead of uniform")
+ap.add_argument("--ab", default="", help="--pf-stages: A8 arms 'name=0|1,…;…' (the patches an arm turns away from their "
+                "defaults, put back after it; the defaults' arm first): µs a call each, every arm's chunk output (fp32) "
+                "bitwise == the defaults' arm (a check)")
+ap.add_argument("--no-a16", action="store_true", help="--pf-stages: the A8 arms only")
 a = ap.parse_args()
 sys.path.insert(0, a.fitq2)
 import fitq2 as F2  # noqa: E402
@@ -208,13 +218,30 @@ if a.time:
 
 
 def staged(R):
-    """a prompt chunk of R rows (uniform random routing), A16 then A8: µs a call for the stage masks 3 (plan + rot),
-    7 (+ up), 15 (+ down), 31 (+ combine) — each stage's share by difference"""
+    """a prompt chunk of R rows (uniform random routing, or --skew), A16 then A8 (--ab: A8 arms): µs a call for the
+    stage masks 3 (plan + rot), 7 (+ up), 15 (+ down), 31 (+ combine) — each stage's share by difference"""
     z = torch.randn(R, L, device=dev, generator=gen).bfloat16()
-    ids = torch.stack([torch.randperm(E, generator=cg)[:TK] for _ in range(R)]).int().to(dev).contiguous()
+    if a.skew:
+        pe = torch.exp(torch.randn(E, generator=cg, dtype=torch.float64) * 0.8)
+        pe = (pe / pe.sum()).to(dev)
+        u = torch.rand(R, E, device=dev, generator=gen, dtype=torch.float64).clamp_(1e-12, 1 - 1e-12)
+        ids = torch.topk(torch.log(pe)[None] - torch.log(-torch.log(u)), TK, dim=1).indices.int().contiguous()
+        del u
+    else:
+        ids = torch.stack([torch.randperm(E, generator=cg)[:TK] for _ in range(R)]).int().to(dev).contiguous()
     w = (torch.rand(R, TK, device=dev, generator=gen) * 0.3 + 0.05).contiguous()
-    for a8_ in (False, True):
+    c_e = torch.bincount(ids.flatten().long(), minlength=E).cpu()
+    print(f"[moe-fitq] stages routing {'skew' if a.skew else 'uniform'}: count mean {float(c_e.double().mean()):.0f}, "
+          f"max {int(c_e.max())}, cv {float(c_e.double().std() / c_e.double().mean()):.2f}, < 64: {int((c_e < 64).sum())}",
+          flush=True)
+    arms = [(False, "")] if not a.no_a16 else []
+    arms += [(True, x) for x in ([""] + [y for y in a.ab.split(";") if y] if a.ab else [""])]
+    ref = None
+    for a8_, arm in arms:
         m.fitq_a8(a8_)
+        sets = [(kv.split("=")[0], kv.split("=")[1] == "1") for kv in arm.split(",") if kv]
+        for nm_, on in sets:
+            m.patch(nm_, on)
         s_ = m.scratch_new(R)
         res = []
         for mask in (3, 7, 15, 31):
@@ -230,8 +257,22 @@ def staged(R):
             res.append(ev[0].elapsed_time(ev[1]) / 3 * 1e3)
         m.stages(31)
         d = [res[0]] + [res[i] - res[i - 1] for i in range(1, 4)]
-        print(f"[moe-fitq] stages {'A8 ' if a8_ else 'A16'} M {R} prompt: total {res[3]:9.1f} µs · plan + rot {d[0]:.1f} · "
-              f"up {d[1]:.1f} · down {d[2]:.1f} · combine {d[3]:.1f}", flush=True)
+        print(f"[moe-fitq] stages {'A8 ' if a8_ else 'A16'}{' [' + arm + ']' if arm else ''} M {R} prompt: total "
+              f"{res[3]:9.1f} µs · plan + rot {d[0]:.1f} · up {d[1]:.1f} · down {d[2]:.1f} · combine {d[3]:.1f}", flush=True)
+        if os.environ.get("M5F_MOE_PROF"):  # (the profiling build, tests/prof_moe_fq8.py: one call's phase sums)
+            m.stages(256 | 31)
+            m.experts(HE[0], s_, z, ids, w, False, False)
+            m.stages(256 | 31)
+            m.stages(31)
+        if a8_ and a.ab:
+            o = m.experts(HE[0], s_, z, ids, w, False, True)
+            if ref is None:
+                ref = o
+            else:
+                ok(torch.equal(o, ref), f"--ab [{arm}] M {R} {'skew' if a.skew else 'uniform'}: chunk out (fp32) == the "
+                   f"defaults' arm, bitwise ({int((o != ref).sum())} differ)")
+        for nm_, on in sets:
+            m.patch(nm_, not on)
         m.scratch_free(s_)
     m.fitq_a8(False)
 

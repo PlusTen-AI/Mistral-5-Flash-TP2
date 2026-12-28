@@ -124,7 +124,9 @@ def draft_args(S):
         import settings  # (server/settings.py, stdlib only)
         S = settings.defaults()[0]
     slots = int(S["server"]["slots"])
-    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    dc = S.get("decode", {})  # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts
+    # + 1), copy_rows); the table's values for R ≤ slots × (drafts + 1) are the same either way)
+    rmax = dspark_cost.rmax_of(slots, DRAFTS, dc.get("copy_rows", 0) if dc.get("copy") and dc.get("copy_shared") else 0)
     pts = sorted(CHAIN_MS)
     chain = [dspark_cost.lerp(pts, B) if B <= pts[-1][0] else pts[-1][1] for B in range(1, slots + 1)]
     return {"round_cost": dspark_cost.round_cost(slots, rmax, ROUND_VERIFY_MS, ROUND_REST_MS), "rmax": rmax,
