@@ -92,7 +92,40 @@ __global__ void __launch_bounds__(256) k_r1(const bf16* __restrict__ x, long ldx
   }
 }
 
+// zstat_rows: one CTA of 128 threads over the call; thread g < n / 128 a 128-column group over every row
+__global__ void __launch_bounds__(128) k_zstat(const bf16* __restrict__ x, long ldx, int M, int ng,
+                                               unsigned long long* __restrict__ c) {
+  const int g = threadIdx.x;
+  unsigned long long ze = 0, zg = 0;
+  bool all = true;
+  if (g < ng)
+    for (int m = 0; m < M; m++) {
+      const uint4* r = reinterpret_cast<const uint4*>(x + size_t(m) * ldx + size_t(g) * 128);
+      int z = 0;
+      for (int v = 0; v < 16; v++) {
+        const uint4 u = r[v];
+        const unsigned w[4] = {u.x, u.y, u.z, u.w};
+        for (int i = 0; i < 4; i++) z += ((w[i] & 0x7fffu) == 0) + ((w[i] & 0x7fff0000u) == 0);
+      }
+      ze += z, zg += z == 128;
+      all = all && z == 128;
+    }
+  if (g < ng) {
+    atomicAdd(c + 2, ze), atomicAdd(c + 3, zg);
+    if (all) atomicAdd(c + 4, 1ull);
+  }
+  if (g == 0) atomicAdd(c + 0, (unsigned long long)M), atomicAdd(c + 1, (unsigned long long)M * ng * 128),
+              atomicAdd(c + 5, (unsigned long long)ng);
+}
+
 }  // namespace
+
+void zstat_rows(const bf16* x, long ldx, int M, int n, unsigned long long* c, cudaStream_t s) {
+  if (M <= 0) return;
+  if (n % 128 || n / 128 > 128 || ldx % 8) qlog::fail("glue", "zstat_rows: n %d, ldx %ld", n, ldx);
+  k_zstat<<<1, 128, 0, s>>>(x, ldx, M, n / 128, c);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void embed_half(const bf16* table, int lo, int rows, int H, const int* ids, int M, bf16* e, cudaStream_t s) {
   if (M <= 0) return;

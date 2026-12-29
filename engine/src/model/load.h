@@ -61,6 +61,8 @@ struct QCall {
   int ldy;
 };
 bool qlinear_n(const QCall* c, int n, int kind, int M, cudaStream_t s, void* ws);
+// P4860 (DsaW::split): w (FITQ, rot_out 128) re-laid as its output columns [0, cut) then [cut, out) — load.cc
+void fitq_split_cols(const QLin& w, int cut, QLin h[2]);
 size_t qws_bytes_n(const QLin* const* w, int n, int M);
 // serve.toml server.fitq_act (init, before the engine makes its MoE scratch; kernels/fitq/fitq.cu): "a16" (default: the
 // pack's values) · "a8" every FITQ linear (fitq_model().a8) and routed expert (moe_fitq_a8) in A8 · "a8_prefill" the
@@ -118,6 +120,11 @@ constexpr int kIqN = 1024, kIkwN = 136;       // indexer q [8][128]; [wk 128 ‖
 struct DsaW {
   QLin wq, wk, wv;        // → QKV columns 0 / 8192 / 8448 (every head, replicated)
   QLin wo;                // [8192 → 5632] (replicated: no all-reduce)
+  // P4860 dsa_wsplit (FITQ packs): wq and wo stored as two output-column halves one after the other (wq 4096 | 4096 =
+  // heads 0–15 | 16–31, wo 2816 | 2816) — the same bytes; wq / wo above then own the device blocks and are never called
+  // whole (every call takes the halves: a column's bits are the full call's — fitq_dense.h "Bits"). qh / oh: the views
+  bool split = false;
+  QLin qh[2], oh[2];
   R1 wo_r1;               // (ablit sidecar) wo's correction (whole z)
   QLin iq;                // indexer wq_b [5632 → 1024] (EXL3 6 bits / FITQ fq6)
   Lin ikw;                // bf16 [wk 128 ‖ weights_proj 8]
@@ -126,6 +133,17 @@ struct DsaW {
 struct MoeW {
   Lin router;              // fp32 output (lin_forward_f32)
   QLin down, up;           // latent down [5632 → 1536], up [1536 → 5632] (replicated)
+  // P4862 moe_rsplit (FITQ packs): the router as two Lins of 256 experts (the whole router's K splits: a column's bits
+  // are the whole's — kernels/linear "S chosen at upload … never from M", here forced) and the latent down as two
+  // column halves (fitq_split_cols); router then empty, down owns the block — every call takes the halves
+  bool rsplit = false;
+  Lin rh[2];
+  QLin dh[2];
+  // P4870 moe_lat_mix (FITQ packs): the latent up stored as its two output-column halves (fitq_split_cols: 2816 | 2816,
+  // the same bytes) — up then owns the block and is never called whole: decode / verify steps with the patch run this
+  // rank's half, every other call both (a column's bits are the whole call's). uh: the views
+  bool usplit = false;
+  QLin uh[2];
   float* bias = nullptr;   // router_biases [512] (logit space: Flash)
   bf16* lnorm = nullptr;   // routed_expert_norm [1536]
   bf16* sc_norm = nullptr; // shortcut_moe_pre_norm [5632] (the trunk's; the MTP has none)

@@ -34,7 +34,7 @@ void fitq_set_act(const std::string& form) {
 FitqModel fitq_model() {
   FitqModel m;
   m.pdl = patch::on(patch::exl3_pdl);
-  m.a8 = g_fitq_a8;
+  m.a8 = g_fitq_a8 || patch::on(patch::fitq_dec_a8);  // (P4863: the decode kinds too — a8_pf keeps the prompt's)
   m.dk = patch::on(patch::fitq_dk);
   m.a8_pf = g_fitq_a8_pf;
   m.pf8n = patch::on(patch::fitq_pf8n);

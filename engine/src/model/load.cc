@@ -163,6 +163,11 @@ struct Loader {
     d.wv = x3(a + "wv", kH, 256);
     d.wo = x3(a + "wo", kDsaQ, kH);
     d.wo_r1 = r1(a + "wo", kDsaQ, kH);
+    if (d.wq.fitq() && d.wo.fitq()) {  // P4860 (load.h DsaW::split): the layout always; the patch picks the calls
+      fitq_split_cols(d.wq, kDsaQ / 2, d.qh);
+      fitq_split_cols(d.wo, kH / 2, d.oh);
+      d.split = true;
+    }
     const std::string i = a + "indexer.";
     d.iq = x3(i + "wq_b", kH, kIqN);
     d.ikw = lin({i + "wk.weight", i + "weights_proj.weight"}, true, PF12_IKW);
@@ -196,14 +201,32 @@ struct Loader {
     want_dt(p + "router_biases", "F32");
     m.bias = f32(p + "router_biases", kExperts);
     m.down = x3(p + "routed_expert_down_proj", kH, kMoeLatent);
+    if (m.down.fitq() && m.router.n == kExperts && m.router.k == kH) {  // P4862 (load.h MoeW::rsplit)
+      const int split = m.router.split;
+      const bool d12 = m.router.dec12;
+      const int mode = m.router.pk ? (m.router.w ? kPack12Both : kPack12Only) : kPack12None;
+      lin_free(m.router);
+      auto v = W.slice(p + "gate.weight");
+      if (v.size() != size_t(kExperts) * kH * 2) qlog::fail("load", "%s gate: %zu bytes", p.c_str(), v.size());
+      for (int h = 0; h < 2; h++) {
+        m.rh[h] = lin_make(WMat::BF16, kExperts / 2, kH, v.data() + size_t(h) * (kExperts / 2) * kH * 2, nullptr, split, mode);
+        m.rh[h].dec12 = d12;
+      }
+      fitq_split_cols(m.down, kMoeLatent / 2, m.dh);
+      m.rsplit = true;
+    }
     m.up = x3(p + "routed_expert_up_proj", kMoeLatent, kH);
+    if (m.up.fitq()) {  // P4870 (load.h MoeW::usplit): the layout always; the patch picks the calls
+      fitq_split_cols(m.up, kH / 2, m.uh);
+      m.usplit = true;
+    }
     m.up_r1 = r1(p + "routed_expert_up_proj", kMoeLatent, kH);
     m.lnorm = bf(p + "routed_expert_norm.weight", kMoeLatent);
     if (shortcut) m.sc_norm = bf(p + "shortcut_moe_pre_norm.weight", kH);
     m.sh1 = x3(p + "shared_experts.w1", kH, kSharedHidden / 2);
     m.sh2 = x3(p + "shared_experts.w2", kSharedHidden / 2, kH);
     m.sh2_r1 = r1(p + "shared_experts.w2", kSharedHidden / 2, kH);
-    if (m.router.n != kExperts || m.router.k != kH)
+    if (!m.rsplit && (m.router.n != kExperts || m.router.k != kH))
       qlog::fail("load", "%s: router %d × %d", p.c_str(), m.router.n, m.router.k);
     if (experts) {
       m.ex = moe_upload(W, p);
@@ -219,7 +242,7 @@ void free_dsa(DsaW& d) {
     if (p) cudaFree(p);
 }
 void free_moe(MoeW& m) {
-  lin_free(m.router);
+  lin_free(m.router), lin_free(m.rh[0]), lin_free(m.rh[1]);
   for (void* p : {(void*)m.bias, (void*)m.lnorm, (void*)m.sc_norm})
     if (p) cudaFree(p);
   if (m.ex) moe_free(m.ex), m.ex = nullptr;
@@ -280,6 +303,30 @@ float fitq_unit(int code) {
   return 0.f;
 }
 }  // namespace
+
+// P4860 (load.h DsaW::split): w's output columns [0, cut) then [cut, out) each as its own [in/16][n/16][W] rows, in
+// w's own device block (the same bytes, reordered on the device); h[0] / h[1] the halves' views (s_row and σ_out at
+// their offsets, σ_in shared). cut a multiple of 128 (the output Hadamard blocks)
+void fitq_split_cols(const QLin& w, int cut, QLin h[2]) {
+  const FitqLin& f = w.f;
+  if (!w.fitq() || cut % 128 || cut <= 0 || cut >= f.out || f.rot_out != 128)
+    qlog::fail("load", "fitq_split_cols: %d of %d outputs (rot_out %d)", cut, f.out, f.rot_out);
+  const size_t wd = size_t(fitq_words(f.code)), kt = size_t(f.in) / 16, nt = size_t(f.out) / 16, ct = size_t(cut) / 16;
+  const size_t row = nt * wd * 4, a = ct * wd * 4, b = (nt - ct) * wd * 4;
+  char* base = reinterpret_cast<char*>(const_cast<uint32_t*>(f.streams));
+  void* tmp = nullptr;
+  CUDA_CHECK(cudaMalloc(&tmp, kt * row));
+  CUDA_CHECK(cudaMemcpy2D(tmp, a, base, row, a, kt, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy2D(static_cast<char*>(tmp) + kt * a, b, base + a, row, b, kt, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(base, tmp, kt * row, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaFree(tmp));
+  h[0] = h[1] = w;
+  h[0].f.out = cut, h[1].f.out = f.out - cut;
+  h[1].f.streams = f.streams + kt * ct * wd;
+  h[1].f.s_row = f.s_row + cut;
+  h[1].f.sout = f.sout + cut;
+}
 
 FitqLin fitq_upload(const Weights& W, const std::string& k, int in, int out, std::vector<void*>& dev, size_t* bytes) {
   for (const char* p : {".streams", ".s_row", ".sign_in"})

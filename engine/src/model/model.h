@@ -284,6 +284,16 @@ class Engine {
   // the expert-count probe (expert_count): [kBlocks][2] (experts, bytes) on the device, the steps counted, the last take
   bool ecount_ = false;
   unsigned long long* ecnt_ = nullptr;
+  // (test-only profiling, default off) M5F_PROF_ZSTAT=1: the shared / dense w2 inputs' exact zeros in synchronized
+  // decode / verify steps (kernels/glue zstat_rows; counters [2][6] on the device, a [zstat] line every 32 such steps);
+  // M5F_PROF_GAPS=1: the verify steps' stream time before / in / after the step's graph (a [gaps] line every 64)
+  bool zst_on_ = false;
+  unsigned long long* zst_ = nullptr;
+  long zst_steps_ = 0, gap_n_ = 0;
+  cudaEvent_t gev_[4] = {};
+  bool gev_live_ = false;
+  double gap_ms_[3] = {0, 0, 0};
+  void prof_hooks(int where, bool dec);  // (dec: a verify step) 0 step entry, 1 before the plan's run, 2 after it, 3 step end
   long esteps_ = 0;
   std::vector<double> ebytes_;
   void* dsa_ws_ = nullptr;
@@ -317,6 +327,10 @@ class Engine {
   int* d_fn_ = nullptr;
   // the step (host)
   int M_ = 0, B_ = 0, R_ = 0, maxpos_ = 0;
+  bool idx_dense_ = false;  // P4881 dsa_idx_dense: this decode / verify step's rows all below position 2,048 (layer.cc)
+  // P4880 moe_rdpar (layer.cc moe.down): the fork stream of the router half and its events
+  cudaStream_t rd_s_ = nullptr;
+  cudaEvent_t rd_ev_[2] = {};
   int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
   bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
   // P4820 dsa_rsplit (layer.cc): this step's rows [0, rs_split_) take the DSA row split (a one-sequence prompt step:
@@ -340,6 +354,13 @@ class Engine {
   const bf16* vemb_ = nullptr;
   std::vector<int> vrows_;
   bool prefill_ = false, verify_ = false;
+  // P4870 moe_lat_mix (layer.cc): this step folds the experts' latent into the mixer's collective and runs the latent up
+  // by halves (decode / verify, TP2, P4670 + P4860 on, the pack's split layouts: lat_ok_); its plans' static part
+  bool lat_mix_ = false, lat_ok_ = false;
+  // P4871 ar_wres (layer.cc ar.mix / ar.ffn): the layer whose boundary step the fused all-reduce just ran (wr.attn /
+  // wr.ffn skip it; host, set and cleared while the plan is issued), −1 none
+  int wf_mix_ = -1, wf_ffn_ = -1;
+  bool lat_mix_on() const;
   bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<DsaSeq> dseq_, ldseq_;

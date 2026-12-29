@@ -28,4 +28,9 @@ void relu2c(const bf16* x, long ldx, bf16* y, long ldy, int M, int n, cudaStream
 void r1_apply(const bf16* x, long ldx, int k, const float* z, const float* q, float c, bf16* y, long ldy, int n, int M,
               cudaStream_t s);
 
+// (test-only, M5F_PROF_ZSTAT: model/layer.cc) the w2 input's exact zeros of M rows × n columns of x [M][ldx] (n a
+// multiple of 128): c[0] += M, c[1] += M · n, c[2] += zero elements (±0), c[3] += all-zero 128-column groups summed over
+// rows, c[4] += groups zero in every row of the call, c[5] += n / 128 (the call's groups) — u64 counters, reads only
+void zstat_rows(const bf16* x, long ldx, int M, int n, unsigned long long* c, cudaStream_t s);
+
 }  // namespace PLUS_NS

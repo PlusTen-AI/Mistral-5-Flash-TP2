@@ -31,4 +31,19 @@ void mtp_out_norm(const bf16* routed, long ldr, const bf16* shared, long lds, co
 // drafter's shared w1 (an EXL3 linear: no activation epilogue). Elementwise: any n, the same bits a value.
 void mtp_relu2(bf16* x, long n, float c, cudaStream_t s);
 
+// P3241 mtp_lrhead (model/mtp.cc head_step): the draft head's candidates from a rank-R factor's scores.
+// lr_topsel: per row b < B of sc [B][n] fp32 (the factor's scores of this rank's vocabulary part), the K largest —
+// idx[b][K] (local ids; ties at the K-th value taken by ascending id: deterministic, batch-invariant, one CTA a row) —
+// and lh's row b (ld n) set to −inf. n ≤ 2^20, K ≤ 1024.
+void lr_topsel(const float* sc, int B, int n, int K, int* idx, float* lh, cudaStream_t s);
+// lr_rerank: lh[b][idx[b][j]] = the NVFP4 Lin's own logit of that row for g[b] (bf16 [B][ldg] × the row's e2m1 · e4m3,
+// fp32 sums in a fixed order, × the global scale) — the draft head's value for those tokens (its kernel's sums in another
+// order). w / s / gs / k: the Lin's kernel layout (kernels/linear: per 16-row tile and k32 block 256 B of codes + 32 B
+// of scales); k % 256 == 0.
+void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g, long ldg, const int* idx, int K, int B,
+               float* lh, long ldh, cudaStream_t s);
+
+// (test-only, M5F_PROF_GDUMP) rows g [B][n] bf16 appended to ring [cap][n] at *cnt (atomic; rows past cap dropped)
+void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* cnt, int cap, cudaStream_t s);
+
 }  // namespace PLUS_NS

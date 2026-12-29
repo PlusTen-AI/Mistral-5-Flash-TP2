@@ -6,6 +6,10 @@
 namespace PLUS_NS {
 
 constexpr int kSfJoin = kHidden + kMoeLatent;  // SF's row (elements) while P4670 moe_join is on: shared ‖ latent partial
+// P4870 moe_lat_mix steps (Engine::lat_mix_): a GDP + MoE block's U row = mixer output ‖ the experts' latent partial (its
+// all-reduce carries both); SF's row = shared ‖ the latent up (this rank's 2816 columns, −0.0 in the peer's)
+constexpr int kUJoin = kHidden + kMoeLatent;
+constexpr int kSfUp = 2 * kHidden;
 constexpr int kRwp = 96;                        // RWP's row (bytes): ids at 0, weights at 48
 constexpr int kFfnHidR = kDenseHidden / 2;      // H1's row: the dense w1 output (the rank's 11264; the shared one 3584)
 
@@ -41,6 +45,7 @@ struct Engine::Bufs {
   // partial 1536] 14,336 B a row, both all-reduced in one call (the buffer's program rows re-typed per step)
   bf16* SF;
   float* RL;             // router logits [512] fp32
+  float* RLT = nullptr;  // P4862: the router's halves' outputs [rows][256] each (decode: this rank's; else both, rows apart)
   int* RID;              // [10] expert ids (slot order)
   float* RW;             // [10] weights
   // the route's rows as the program moves them (SP steps: the route copies its rows here, the experts take every row
@@ -57,7 +62,7 @@ struct Engine::Bufs {
   // taps only (made at the first set_taps)
   bf16* GO = nullptr;    // GDP: the delta rule's output before the gated norm [1280]
   // program buffer ids
-  int bS, bE, bA, bC, bFN, bU, bY, bDB, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO, bH1,
+  int bS, bE, bA, bC, bFN, bU, bUL, bY, bDB, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO, bH1,
       bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP;
 };
 

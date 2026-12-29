@@ -128,6 +128,10 @@ void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz
                      int M, bool dec, float* part, int ld, cudaStream_t s);
 // RMSNorm1536 of the all-reduced r (numerics above); ldr / ldo % 8 == 0
 void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, int ldo, cudaStream_t s);
+// P4870 moe_lat_mix: the same norm, r2 (non-null) the peer's partial — the input bf16(float(r) + float(r2)) per element
+// (the all-reduce's sum), written back over r — and z (non-null) nz columns a row set to −0.0 (ldr2 / ldz / nz % 8 == 0)
+void moe_latent_norm_x(bf16* r, int ldr, bf16* r2, int ldr2, const bf16* w, int M, bf16* out, int ldo, bf16* z, int ldz,
+                       int nz, cudaStream_t s);
 
 // ---- building a layer (moe_upload's steps; the tests build synthetic layers with them) ------------------------------
 // the 512 widths (2·K, moe_k2_any: w1 / w2 of each expert; FITQ kMoeFq3p5) and this rank's hidden n of each

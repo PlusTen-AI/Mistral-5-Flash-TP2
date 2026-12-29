@@ -270,18 +270,44 @@ __device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const uint32_t*>(&v);
 }
+// P4870 moe_lat_mix (LatX, all null / 0: the plain norm): r2 — the peer's partial (DSA blocks: the wo gather's second
+// piece): the input is bf16(float(r) + float(r2)) per element — the transport's all-reduce sum (rdma_ar add2), written
+// back over r (the latent as the all-reduce would leave it: taps) · z — nz columns of each row set to −0.0 (0x8000: the
+// up's peer half in the FFN all-reduce's row, x + (−0) = x)
+struct LatX {
+  bf16* r2 = nullptr;
+  int ldr2 = 0;
+  bf16* z = nullptr;
+  int ldz = 0, nz = 0;
+};
 template <bool PDL = false>
 __global__ void __launch_bounds__(128) k_latent_norm(const bf16* __restrict__ r, int ldr, const bf16* __restrict__ wt,
-                                                     int M, bf16* __restrict__ out, int ldo) {
+                                                     int M, bf16* __restrict__ out, int ldo, LatX X) {
   if constexpr (PDL) p380::enter();
   constexpr int NB = kLat / 256;  // 6
   const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (row >= M) return;
+  if (X.z)  // (before the wait would do too: nothing reads it until the FFN all-reduce)
+    for (int c = 8 * lane; c < X.nz; c += 256)
+      *reinterpret_cast<uint4*>(X.z + size_t(row) * X.ldz + c) = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
   float x[8 * NB];
 #pragma unroll
   for (int i = 0; i < NB; i++) {
     const uint4 v = *reinterpret_cast<const uint4*>(r + size_t(row) * ldr + 256 * i + 8 * lane);
     const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+    if (X.r2) {
+      const uint4 v2 = *reinterpret_cast<const uint4*>(X.r2 + size_t(row) * X.ldr2 + 256 * i + 8 * lane);
+      const uint32_t u2[4] = {v2.x, v2.y, v2.z, v2.w};
+      uint32_t o[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        x[8 * i + 2 * j] = bf16r(__fadd_rn(bf_lo(u[j]), bf_lo(u2[j])));
+        x[8 * i + 2 * j + 1] = bf16r(__fadd_rn(bf_hi(u[j]), bf_hi(u2[j])));
+        o[j] = pack_bf2(x[8 * i + 2 * j], x[8 * i + 2 * j + 1]);
+      }
+      *reinterpret_cast<uint4*>(const_cast<bf16*>(r) + size_t(row) * ldr + 256 * i + 8 * lane) = make_uint4(o[0], o[1], o[2], o[3]);
+      continue;
+    }
 #pragma unroll
     for (int j = 0; j < 4; j++) x[8 * i + 2 * j] = bf_lo(u[j]), x[8 * i + 2 * j + 1] = bf_hi(u[j]);
   }
@@ -2572,6 +2598,8 @@ bool g_fitq_a8 = false;     // moe_fitq_a8 (the model's server.fitq_act)
 bool g_fitq_a8_pf = false;  // moe_fitq_a8_prefill (server.fitq_act "a8_prefill"): prompt chunks only
 }  // namespace
 void moe_fitq_a8(bool on) { g_fitq_a8 = on; }
+// (P4863 fitq_dec_a8: the dec kind's A8 scratch also when the patch is on at the scratch's making)
+bool dec_a8_any() { return g_fitq_a8 || patch::on(patch::fitq_dec_a8); }
 void moe_fitq_a8_prefill(bool on) { g_fitq_a8_pf = on; }
 namespace {
 // xh / xd rows: every member of a dec call (≤ 10 × 128: its up and down read them in one launch each); a prompt chunk's
@@ -2597,7 +2625,7 @@ void pfs_attr();  // (P2987: below)
 size_t moe_scratch_bytes(int max_rows) {
   const size_t P = size_t(max_rows) * kTK, X = size_t(x_rows(max_rows));
   return P * 4 + size_t(kPlanPC) * kNE * 4 + (P + kNE) * sizeof(int4) + 16 + size_t(max_ranges(max_rows) + 1) * 4 +
-         X * (kLat + kNi) * 2 + P * kLat * 4 + (g_fitq_a8 ? X * kQ8Row : 0) + tile_bytes(max_rows);
+         X * (kLat + kNi) * 2 + P * kLat * 4 + (dec_a8_any() ? X * kQ8Row : 0) + tile_bytes(max_rows);
 }
 MoeScratch* moe_scratch(int max_rows) {
   if (max_rows < 1) qlog::fail("moe", "scratch for %d rows", max_rows);
@@ -2620,7 +2648,7 @@ MoeScratch* moe_scratch(int max_rows) {
   CUDA_CHECK(cudaMalloc(&s->xh, size_t(s->xr) * kLat * 2));
   CUDA_CHECK(cudaMalloc(&s->xd, size_t(s->xr) * kNi * 2));
   CUDA_CHECK(cudaMalloc(&s->y, P * kLat * 4));
-  if (g_fitq_a8) CUDA_CHECK(cudaMalloc(&s->q8, size_t(s->xr) * kQ8Row));  // (the dec kind's A8; prompt: xh / xd)
+  if (dec_a8_any()) CUDA_CHECK(cudaMalloc(&s->q8, size_t(s->xr) * kQ8Row));  // (the dec kind's A8; prompt: xh / xd)
   {
     const size_t ni = size_t(max_items(max_rows, false));
     CUDA_CHECK(cudaMalloc(&s->toff, tile_bytes(max_rows)));
@@ -2675,7 +2703,7 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   const int sg = g_stages;
   // moe_fitq_a8 (moe.h): a FITQ layer in A8 — the dec kind 16-row items (k_rot, k_q8, k_a8: the q8 rows), the prompt
   // kind 128-row items (k_rq8_t, k_tiles, k_fq8: token rows in xh's memory, member rows in xd's)
-  const bool a8 = E->f1 && (g_fitq_a8 || (g_fitq_a8_pf && !dec));  // (a8_prefill: the prompt kind only)
+  const bool a8 = E->f1 && (g_fitq_a8 || (dec && patch::on(patch::fitq_dec_a8)) || (g_fitq_a8_pf && !dec));  // (a8_prefill: the prompt kind only)
   if (a8 && dec && !sc->q8) qlog::fail("moe", "fitq_act a8: the scratch was made before moe_fitq_a8(true)");
   if (a8 && !dec && size_t(M) * kT8Row > size_t(sc->xr) * kLat * 2)
     qlog::fail("moe", "fitq A8 prompt chunk: %d token rows do not fit xh (%d rows)", M, sc->xr);
@@ -2918,10 +2946,17 @@ void moe_count_used(const MoeExperts* E, const MoeScratch* sc, unsigned long lon
 }
 
 void moe_latent_norm(const bf16* r, int ldr, const bf16* w, int M, bf16* out, int ldo, cudaStream_t s) {
+  moe_latent_norm_x(const_cast<bf16*>(r), ldr, nullptr, 0, w, M, out, ldo, nullptr, 0, 0, s);
+}
+void moe_latent_norm_x(bf16* r, int ldr, bf16* r2, int ldr2, const bf16* w, int M, bf16* out, int ldo, bf16* z, int ldz,
+                       int nz, cudaStream_t s) {
   if (M <= 0) return;
-  if (ldr % 8 || ldo % 8) qlog::fail("moe", "latent norm: ldr %d, ldo %d", ldr, ldo);
-  if (pdl_more(M)) p380::launch(k_latent_norm<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, r, ldr, w, M, out, ldo);
-  else k_latent_norm<false><<<cdiv(M, 4), 128, 0, s>>>(r, ldr, w, M, out, ldo);
+  if (ldr % 8 || ldo % 8 || (r2 && ldr2 % 8) || (z && (ldz % 8 || nz % 8)))
+    qlog::fail("moe", "latent norm: ldr %d, ldo %d, ldr2 %d, ldz %d, nz %d", ldr, ldo, ldr2, ldz, nz);
+  LatX X;
+  X.r2 = r2, X.ldr2 = ldr2, X.z = z, X.ldz = ldz, X.nz = z ? nz : 0;
+  if (pdl_more(M)) p380::launch(k_latent_norm<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, (const bf16*)r, ldr, w, M, out, ldo, X);
+  else k_latent_norm<false><<<cdiv(M, 4), 128, 0, s>>>(r, ldr, w, M, out, ldo, X);
   CUDA_CHECK(cudaGetLastError());
 }
 

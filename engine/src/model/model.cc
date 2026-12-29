@@ -59,6 +59,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   const double mem0 = mem_available_gib(false);
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&rd_s_, cudaStreamNonBlocking));  // (P4880)
+  for (auto& e : rd_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   qlog::info("model", "rank %d · patches: %s", c_.rank, patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
@@ -74,7 +76,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     size_t b = qws_bytes(W_.head, c_.logit_rows);
     for (const BlockW& B : W_.blocks) {
       std::vector<const QLin*> v;
-      if (B.dsa) {
+      if (B.dsa && B.d.split) {  // (P4860's layout: the halves' calls and groups)
+        const DsaW& d = B.d;
+        v = {&d.qh[0], &d.qh[1], &d.wk, &d.wv, &d.oh[0], &d.oh[1], &d.iq};
+        const QLin* g[4] = {&d.qh[0], &d.qh[1], &d.wk, &d.wv};
+        const QLin* g1[3] = {&d.qh[c_.rank], &d.wk, &d.wv};
+        const QLin* g2[2] = {&d.oh[0], &d.oh[1]};
+        b = std::max({b, qws_bytes_n(g, 4, kDecMaxRows), qws_bytes_n(g1, 3, kDecMaxRows), qws_bytes_n(g2, 2, kDecMaxRows)});
+      } else if (B.dsa) {
         v = {&B.d.wq, &B.d.wk, &B.d.wv, &B.d.wo, &B.d.iq};
         const QLin* g[3] = {&B.d.wq, &B.d.wk, &B.d.wv};
         b = std::max(b, qws_bytes_n(g, 3, kDecMaxRows));
@@ -85,6 +94,16 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       }
       if (B.ffn == 'd') v.push_back(&B.f.w1), v.push_back(&B.f.w2);
       if (B.ffn == 'm') v.push_back(&B.m.down), v.push_back(&B.m.up), v.push_back(&B.m.sh1), v.push_back(&B.m.sh2);
+      if (B.ffn == 'm' && B.m.rsplit) {  // (P4862's halves: the calls and the pair)
+        const QLin* g2[2] = {&B.m.dh[0], &B.m.dh[1]};
+        b = std::max(b, qws_bytes_n(g2, 2, kDecMaxRows));
+        v.push_back(&B.m.dh[0]), v.push_back(&B.m.dh[1]);
+      }
+      if (B.ffn == 'm' && B.m.usplit) {  // (P4870's halves: the calls and the pair)
+        const QLin* g2[2] = {&B.m.uh[0], &B.m.uh[1]};
+        b = std::max(b, qws_bytes_n(g2, 2, kDecMaxRows));
+        v.push_back(&B.m.uh[0]), v.push_back(&B.m.uh[1]);
+      }
       for (const QLin* x : v) b = std::max(b, qws_bytes(*x, MR));
     }
     exl3_ws_bytes_ = b;
@@ -119,10 +138,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
         return n;
       };
       for (const BlockW& B : W_.blocks) {
-        dc = std::max(dc, B.dsa ? sz({&B.d.wq, &B.d.wk, &B.d.wv, &B.d.wo, &B.d.iq})
+        dc = std::max(dc, B.dsa && B.d.split ? sz({&B.d.qh[0], &B.d.qh[1], &B.d.wk, &B.d.wv, &B.d.oh[0], &B.d.oh[1], &B.d.iq})
+                          : B.dsa ? sz({&B.d.wq, &B.d.wk, &B.d.wv, &B.d.wo, &B.d.iq})
                                 : sz({&B.g.wq, &B.g.wk, &B.g.wv, &B.g.wz, &B.g.wo}));
         if (B.ffn == 'd') dc = std::max(dc, sz({&B.f.w1, &B.f.w2}));
-        if (B.ffn == 'm') dc = std::max(dc, sz({&B.m.down, &B.m.up, &B.m.sh1, &B.m.sh2}));
+        if (B.ffn == 'm')
+          dc = std::max(dc, B.m.usplit ? sz({&B.m.down, &B.m.uh[0], &B.m.uh[1], &B.m.sh1, &B.m.sh2})
+                                       : sz({&B.m.down, &B.m.up, &B.m.sh1, &B.m.sh2}));
       }
       if (dc) dc += size_t(16) << 10;  // (each entry rounded up to 256 bytes)
       fitq_dcache_init(dc, s_);
@@ -189,7 +211,12 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     // P4820: the row split codes a cache row below kRsCacheRows (dsa.cu rs_code)
     if (long(c_.slots) * v.slot_rows >= kRsCacheRows || c_.max_rows > kRsMaxPos) rs_ok_ = false;
   }
-  if (rs_ok_ && patch::on(patch::dsa_rsplit)) rs_alloc();  // (P4820: before the server's pool; else at its first step)
+  if (rs_ok_ && patch::on(patch::dsa_rsplit)) rs_alloc();
+  {  // P4870 (layer.cc): every MoE block's up and every DSA block's wq / wo in their split layouts, TP2
+    lat_ok_ = pc_ && pc_->world() == 2;
+    for (const BlockW& B : W_.blocks)
+      if ((B.ffn == 'm' && !B.m.usplit) || (B.dsa && !B.d.split)) lat_ok_ = false;
+  }  // (P4820: before the server's pool; else at its first step)
   hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
   d_vrows_ = dmalloc<int>(c_.max_rows);  // (vision: a prompt step's given rows)
   d_zrow_ = dmalloc<bf16>(kHidden);        // (vision: the drafter's image-token row on the rank without the output)
@@ -282,7 +309,7 @@ Engine::~Engine() {
     for (void* p : {(void*)b.S, (void*)b.E, (void*)b.A, (void*)b.C, (void*)b.FN, (void*)b.U, (void*)b.Y, (void*)b.DB,
                     (void*)b.CORE, (void*)b.QKV, (void*)b.QN, (void*)b.IQ, (void*)b.KW, (void*)b.Q8, (void*)b.WQ,
                     (void*)b.CAND, (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT, (void*)b.PART, (void*)b.LSE,
-                    (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F, (void*)b.SF, (void*)b.RL,
+                    (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F, (void*)b.SF, (void*)b.RL, (void*)b.RLT,
                     (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP, (void*)b.RN, (void*)b.RT,
                     (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.GO})
       if (p) cudaFree(p);
@@ -291,6 +318,9 @@ Engine::~Engine() {
   pc_.reset();
   comm_.reset();
   if (s_) cudaStreamDestroy(s_);
+  if (rd_s_) cudaStreamDestroy(rd_s_);
+  for (auto& e : rd_ev_)
+    if (e) cudaEventDestroy(e);
 }
 
 void Engine::alloc_buffers() {
@@ -308,6 +338,7 @@ void Engine::alloc_buffers() {
   mk(b.PART, MR * PR), mk(b.LSE, MR * kDsaHeads), mk(b.PART2, MR * 2 * PR), mk(b.LSE2, MR * 2 * kDsaHeads);
   mk(b.O, MR * kDsaQ);
   mk(b.H1, MR * kFfnHidR), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK);
+  mk(b.RLT, MR * kMoeExperts);  // (P4862: two halves of MR rows)
   mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
   mk(b.Z, MR * kMoeLatent), mk(b.RP, MR * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
   mk(b.HN, MR * H), mk(b.HR, LR * H), mk(b.LOGH, LR * kVocabHalf), mk(b.LOG, LR * kVocab);
@@ -338,6 +369,12 @@ bool Engine::has_drafter() const {
 #else
   return false;
 #endif
+}
+
+// P4870 moe_lat_mix's plan-time part (layer.cc: o.weights; the step adds !prefill_): it needs P4670's SF re-type and
+// P4860's DSA wo gather
+bool Engine::lat_mix_on() const {
+  return lat_ok_ && patch::on(patch::moe_lat_mix) && patch::on(patch::moe_join) && patch::on(patch::dsa_wsplit);
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------
@@ -378,12 +415,15 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   if (ciq.id >= 0) ci_begin(ciq, pos, slot, prefill, verify);  // (after the flush: the save holds the committed state)
+  prof_hooks(0, !prefill && verify);
   mtp_before_step(ids, pos, slot, ss, verify);
   // the step's host arrays
   M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
   vpart_ = verify && spec && spec->part_only;  // P812: the round's accept from the parts (target() part)
   ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
   maxpos_ = pos_bucket(mp, c_.ctx + kSlack);
+  // P4881 dsa_idx_dense: every row's position < the top-k — the selection is every key (a graph key)
+  idx_dense_ = patch::on(patch::dsa_idx_dense) && !prefill && mp + 1 <= kDsaTop;
   rslot_.resize(M), dseq_.resize(B), npend_.assign(B, 0);
   for (int b = 0; b < B; b++) {
     for (int m = ss[b]; m < ss[b + 1]; m++) rslot_[m] = slot[b];
@@ -417,7 +457,50 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     mtp_after_step(ids, pos, slot, ss, end, prefill, img);
   }
   next_after.clear();
+  prof_hooks(3, !prefill && verify);
   return b_->LOG;
+}
+
+// (test-only profiling, model.h: M5F_PROF_ZSTAT / M5F_PROF_GAPS; nothing when both are unset)
+void Engine::prof_hooks(int where, bool dec) {
+  static const bool z = std::getenv(PLUS_ENV("PROF_ZSTAT")) != nullptr, g = std::getenv(PLUS_ENV("PROF_GAPS")) != nullptr;
+  if (!z && !g) return;
+  if (z && where == 3 && dec && sync_mode()) {
+    if (!zst_) {
+      CUDA_CHECK(cudaMalloc(&zst_, 12 * sizeof(unsigned long long)));
+      CUDA_CHECK(cudaMemset(zst_, 0, 12 * sizeof(unsigned long long)));
+    }
+    if (zst_on_ && ++zst_steps_ % 32 == 0 && c_.rank == 0) {
+      unsigned long long h[12];
+      CUDA_CHECK(cudaMemcpyAsync(h, zst_, sizeof h, cudaMemcpyDeviceToHost, s_));
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+      for (int k = 0; k < 2; k++) {
+        const unsigned long long* c = h + 6 * k;
+        if (!c[0]) continue;
+        qlog::info("zstat", "%s w2 input (rank 0) · %ld steps · %llu rows · zeros %.4f of %llu · all-zero 128-groups "
+                   "%.6f of %llu (row, group) · groups zero in every row of a call %.6f of %llu",
+                   k ? "dense" : "shared", zst_steps_, c[0], double(c[2]) / double(c[1]), c[1], double(c[3]) / double(c[1] / 128),
+                   c[1] / 128, double(c[4]) / double(c[5]), c[5]);
+      }
+    }
+    zst_on_ = true;  // (counted from the next synchronized verify step on: the layers read zst_on_ at their run)
+  }
+  if (g && dec && !sync_mode()) {
+    if (!gev_[0])
+      for (auto& e : gev_) CUDA_CHECK(cudaEventCreate(&e));
+    if (where == 0 && gev_live_) {  // the previous verify's events (complete: its round synchronized since)
+      float a, b2, c;
+      CUDA_CHECK(cudaEventElapsedTime(&a, gev_[0], gev_[1]));
+      CUDA_CHECK(cudaEventElapsedTime(&b2, gev_[1], gev_[2]));
+      CUDA_CHECK(cudaEventElapsedTime(&c, gev_[2], gev_[3]));
+      gap_ms_[0] += a, gap_ms_[1] += b2, gap_ms_[2] += c, gap_n_++, gev_live_ = false;
+      if (gap_n_ % 64 == 0 && c_.rank == 0)
+        qlog::info("gaps", "verify · %ld steps · entry→run %.3f · run %.3f · run→end %.3f ms a step (stream time)",
+                   gap_n_, gap_ms_[0] / gap_n_, gap_ms_[1] / gap_n_, gap_ms_[2] / gap_n_);
+    }
+    CUDA_CHECK(cudaEventRecord(gev_[where], s_));
+    if (where == 3) gev_live_ = true;
+  }
 }
 
 // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h; model/lp.cc): the step's logit rows, before anything draws
@@ -582,15 +665,21 @@ void Engine::run_step() {
   else si_.send(up.data(), int(up.size()), s_);
   for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
   chk_begin(s_);
-  // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial)
-  prog_.set_row(b_->bSF, long(patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
+  // P4870: this step's form (layer.cc; decode / verify only — a prompt step keeps the base form)
+  lat_mix_ = !prefill_ && lat_mix_on();
+  // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial;
+  // P4870: shared ‖ the up) · P4870: the GDP + MoE blocks' U (UL: mixer output ‖ the experts' latent partial)
+  prog_.set_row(b_->bSF, long(lat_mix_ ? kSfUp : patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
+  prog_.set_row(b_->bUL, long(lat_mix_ ? kUJoin : kHidden) * 2);
   const auto& P = prog_.plan(M, pm);
+  prof_hooks(1, !prefill_ && verify_);
   if (graph) {
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_)},
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_)},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
   }
+  prof_hooks(2, !prefill_ && verify_);
   if (rs_on_) rs_have_slot_ = rs_slot_, rs_have_gen_ = kv_gen_[rs_slot_], rs_have_ = rs_p0_ + rs_split_;
   const auto c = prog_.count(P);
   char b[256];
