@@ -119,11 +119,24 @@ void moe_scratch_free(MoeScratch* s);
 // logits fp32 [M][ldl] (first 512; ldl % 4 == 0), bias = router_biases fp32 [512] → ids int32 [M][10], w fp32 [M][10]
 // in slot order (numerics above)
 void moe_route(const float* logits, int ldl, const float* bias, int M, int* ids, float* w, cudaStream_t s);
+// P4901 moe_router_pair: the same routing on the router's two column halves as two buffers — lo [M][ldh] experts
+// 0 … 255, hi [M][ldh] experts 256 … 511 (ldh ≥ 256, % 4 == 0): each lane reads its 16 logits from its half, the same
+// values as moe_route on their concatenation (no copy into one [M][512] buffer)
+void moe_route_h(const float* lo, const float* hi, int ldh, const float* bias, int M, int* ids, float* w,
+                 cudaStream_t s);
+// P4900 moe_route_plan (the dec kind, M ≤ kMoeDecMax, M ≤ the scratch's rows): moe_route (hi null: logits [M][ld]) or
+// moe_route_h (hi non-null: halves at ld) and the dec kind's plan of the call (moe_experts' plan_count + plan_place, one
+// chunk) in one launch of one CTA — the same ids / w and the same items / info / members into sc; the call's
+// moe_experts then runs with planned = true (its plan skipped). Nothing may use sc between the two.
+void moe_route_plan(const float* lo, const float* hi, int ld, const float* bias, int M, int* ids, float* w,
+                    MoeScratch* sc, cudaStream_t s);
 // z bf16 [M][ldz] (first 1536; ldz % 4 == 0), ids / w [M][10] (slot order; an id outside [0, 512) is left out) → this
 // rank's partial routed latent part [M][ld] (first 1536; ld % 4 == 0): bf16 (one rounding of the fp32 sum) or fp32.
 // dec = the step kind (decode / verify / draft: true, M ≤ 128; prompt chunk: false) — picks kernels, never bits.
+// planned (dec only): sc already holds this call's plan (moe_route_plan over the same ids) — its two plan launches
+// skipped.
 void moe_experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w, int M,
-                 bool dec, bf16* part, int ld, cudaStream_t s);
+                 bool dec, bf16* part, int ld, cudaStream_t s, bool planned = false);
 void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w,
                      int M, bool dec, float* part, int ld, cudaStream_t s);
 // RMSNorm1536 of the all-reduced r (numerics above); ldr / ldo % 8 == 0

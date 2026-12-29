@@ -65,6 +65,14 @@ The model's math (docs/model.md) and the reference forward (tools/ref/m5f_fwd.py
 16916ca8 (vllm/models/mistral/mistral_large5/nvidia/, Apache-2.0), cross-checked with upstream vLLM @ 9c57e68c97
 (vllm/models/nemotron_shortcut, Apache-2.0).
 
+tools/lr_cal/ (the requests the server answers once to make P3241's draft factor, server/lrbuild.py) holds prompts
+and text windows drawn from public datasets, each under its own license: WildChat-1M (ODC-BY 1.0), databricks-dolly-15k
+(CC BY-SA 3.0), ultrachat_200k (MIT), aya_dataset (Apache-2.0), MATH (hendrycks, MIT), CodeAlpaca-20k (CC BY 4.0),
+KoAlpaca-v1.1a (no license stated on its card; used under its creator's terms), FITQ v5's calibration corpus (fitq/text/NOTICE.md: SQaLe-2 text-to-SQL,
+commitpackft, LiquidAI structured-extraction — MIT / Apache-2.0 — and permissive agent traces), Wikipedia (CC BY-SA
+4.0), exllamav3's standard calibration text (MIT) and Project Gutenberg (public domain); a few requests are this
+project's own.
+
 Not part of this repository (fetched by ./start.sh download, each under its own license):
   the model weights — Mia-AiLab's FITQ2 3.5bpw pack of mistralai/NemoChonk-Flash-422B-A24B-Preview
   (huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw @ 382e7a98; Mistral 5 Ecosystem Open-Weight

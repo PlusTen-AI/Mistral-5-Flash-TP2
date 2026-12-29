@@ -36,7 +36,8 @@ def read(path, name):
         e = h[name]
         a, b = e["data_offsets"]
         fh.seek(8 + n + a)
-        buf = bytearray(fh.read(b - a))
+        buf = bytearray(b - a)  # (read in place: no second copy — the server runs this beside the loaded engine)
+        fh.readinto(buf)
     return torch.frombuffer(buf, dtype=DT[e["dtype"]]).reshape(e["shape"])
 
 
@@ -61,18 +62,29 @@ def main():
         c = codes[r0:r1].cuda()
         v = torch.stack([c & 15, c >> 4], -1).view(r1 - r0, -1).long()
         W[r0:r1] = tab[v] * sc[r0:r1].cuda().float().repeat_interleave(16, 1) * gg
+    del codes, sc, c, v
+    torch.cuda.empty_cache()  # (memory only: the chunks' blocks back — server/lrbuild.py runs this beside the engine)
     torch.manual_seed(1)
     R = a.rank
     if a.states:
-        G = torch.cat([torch.frombuffer(bytearray(open(f, "rb").read()), dtype=torch.bfloat16).view(-1, H)
-                       for f in a.states.split(",")]).cuda().float()
+        def states(f):
+            buf = bytearray(os.path.getsize(f))
+            with open(f, "rb") as fh:
+                fh.readinto(buf)
+            return torch.frombuffer(buf, dtype=torch.bfloat16).view(-1, H)
+        # (rows picked in bf16, then fp32 — the same values as picking them in fp32, a third of the memory: the server
+        # runs this beside the loaded engine)
+        G = torch.cat([states(f) for f in a.states.split(",")]).cuda()
         G = G[G.abs().sum(1) > 0]
         Gh = None
         if a.holdout:
             blk = torch.arange(G.shape[0], device="cuda") // 1024
-            Gh, G = G[blk % a.holdout == a.holdout - 1], G[blk % a.holdout != a.holdout - 1]
+            Gh, G = G[blk % a.holdout == a.holdout - 1].float(), G[blk % a.holdout != a.holdout - 1]
+        G = G.float()
+        if a.holdout:
             print(f"[lr] states: {G.shape[0]} rows for the factor, {Gh.shape[0]} held out (every {a.holdout}th block "
                   f"of 1,024)", flush=True)
+        torch.cuda.empty_cache()  # (memory only)
         C = G.t() @ G / G.shape[0]  # (second moments: the score is linear in g, no centring)
         ev, P = torch.linalg.eigh(C.double())
         P = P[:, -R:].flip(1).float()  # [5632, R], the largest first
@@ -82,6 +94,8 @@ def main():
         S = torch.ones(R, device="cuda")
         Gp = G if Gh is None else Gh
         Gp = Gp[torch.randperm(Gp.shape[0], device="cuda")[:2048]]
+        del G, C  # (memory only: not read again)
+        torch.cuda.empty_cache()
         tag = "in-sample" if Gh is None else "held out"
         hit = collections.Counter()
         mass = 0.0
@@ -103,6 +117,8 @@ def main():
             print(f"[lr] states probe ({tag}, {Gp.shape[0]} rows × 2 halves): full argmax in the top {K}: "
                   f"{hit[K]}/{n} = {hit[K] / n:.4f}", flush=True)
         print(f"[lr] states probe ({tag}): softmax mass held by the top 1024: {mass / n:.4f}", flush=True)
+        del sf, sl, p, top, am, Gt, Gp
+        torch.cuda.empty_cache()  # (memory only)
     else:
         U, S, Vt = torch.svd_lowrank(W, q=a.rank + 64, niter=4)
         A = (U[:, :R] * S[:R]).bfloat16().contiguous()

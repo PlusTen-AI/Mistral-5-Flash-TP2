@@ -34,14 +34,25 @@ void mtp_relu2(bf16* x, long n, float c, cudaStream_t s);
 // P3241 mtp_lrhead (model/mtp.cc head_step): the draft head's candidates from a rank-R factor's scores.
 // lr_topsel: per row b < B of sc [B][n] fp32 (the factor's scores of this rank's vocabulary part), the K largest —
 // idx[b][K] (local ids; ties at the K-th value taken by ascending id: deterministic, batch-invariant, one CTA a row) —
-// and lh's row b (ld n) set to −inf. n ≤ 2^20, K ≤ 1024.
-void lr_topsel(const float* sc, int B, int n, int K, int* idx, float* lh, cudaStream_t s);
+// and lh's row b (ld n) set to −inf (lh null: not written). n ≤ 2^20, K ≤ 1024. The list: the keys above the K-th
+// largest by ascending id, then the ties taken by ascending id.
+// cluster (P3243 mtp_lrsel): a row on a cluster of 8 CTAs (512 threads, 32 contiguous ids a thread, the keys held in
+// registers; each pass's histogram summed over the cluster through distributed shared memory, the placement's counts
+// scanned in id order over the cluster) instead of one CTA re-reading the row from memory each pass — the same passes,
+// the same bins, the same placement: the same list in the same order. n ≤ 131,072 (else, or when the device cannot
+// hold a cluster, the one-CTA kernel).
+void lr_topsel(const float* sc, int B, int n, int K, int* idx, float* lh, cudaStream_t s, bool cluster = false);
 // lr_rerank: lh[b][idx[b][j]] = the NVFP4 Lin's own logit of that row for g[b] (bf16 [B][ldg] × the row's e2m1 · e4m3,
 // fp32 sums in a fixed order, × the global scale) — the draft head's value for those tokens (its kernel's sums in another
 // order). w / s / gs / k: the Lin's kernel layout (kernels/linear: per 16-row tile and k32 block 256 B of codes + 32 B
-// of scales); k % 256 == 0.
+// of scales); k % 256 == 0. cv (P3244 mtp_lrcomp, non-null): the same value into cv[b][j] instead (lh not written).
 void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g, long ldg, const int* idx, int K, int B,
-               float* lh, long ldh, cudaStream_t s);
+               float* lh, long ldh, cudaStream_t s, float* cv = nullptr);
+// P3244 mtp_lrcomp: the full logit rows from the parts' shortlists — lf row b (ld ldf) = −inf everywhere but
+// lf[b][p · nh + ci[b][p][j]] = cv[b][p][j] (ci / cv [B][parts][K]: every part's lr_topsel list and lr_rerank's cv after
+// the row gather): the bytes the parts' −inf rows with their logits written give after their gather. nh % 4 == 0,
+// ldf % 4 == 0.
+void lr_expand(const int* ci, const float* cv, int K, int parts, int B, int nh, float* lf, long ldf, cudaStream_t s);
 
 // (test-only, M5F_PROF_GDUMP) rows g [B][n] bf16 appended to ring [cap][n] at *cnt (atomic; rows past cap dropped)
 void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* cnt, int cap, cudaStream_t s);

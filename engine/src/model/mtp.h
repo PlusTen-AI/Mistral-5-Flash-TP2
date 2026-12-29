@@ -83,6 +83,7 @@
 #include <cuda_runtime.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/cache.h"
@@ -189,11 +190,18 @@ class Mtp {
   void reset(int slot, long q = 0);
   // a prefix checkpoint restored the slot to history q: the drafter's rows ≥ q are gone (a held row is dropped)
   void rewind(int slot, long q);
+  // server.checkpoint_resend (Engine::last_load): the slot's prompt row at pos held again with hidden h (device bf16
+  // [5632]) — as feed() leaves a prompt's last row whose next token is not known yet
+  void hold(int slot, long pos, const bf16* h);
   // the draft graphs (nothing in flight): keep_pinned false every one destroyed, true all but the warm-up's (pin_graphs)
   void drop_graphs(bool keep_pinned = false);
   void pin_graphs();            // the draft graphs held now: the warm-up set drop_graphs(true) keeps
   size_t graphs_held() const;   // draft graphs held
   size_t graph_cap() const;     // … at most (MtpCfg::graph_cap)
+  // P3241 mtp_lrhead's factor (tools/draft_lowrank.py's files in dir: lr_b.bin, lr_a.r<rank>.bin): commit false — the
+  // files' sizes checked only, true — read and attached (draft graphs captured before it: drop them). → "" or why not
+  std::string lr_load(const std::string& dir, bool commit);
+  bool lr_on() const;  // a factor attached
 
   // ---- tests -----------------------------------------------------------------------------------------------------
   // The last draft() call's device buffers, step k < ndraft: logits [B][vocab] fp32, and [B][5632] bf16 u, att (the
@@ -212,5 +220,12 @@ class Mtp {
  private:
   std::unique_ptr<Impl> p_;
 };
+
+// P3241's draft states for its factor (test-only M5F_PROF_GDUMP's ring — server/lrbuild.py sets it at run time): prefix
+// non-empty — the draft head's inputs from now on into a ring of cap rows (cap ≤ 0: as before), appended to
+// <prefix>.r<rank>.bin as M5F_PROF_GDUMP does; "" — off: the ring's rows not yet written appended, the ring freed (draft graphs captured meanwhile hold its
+// kernel: drop them). mtp_gdump_rows: rows in the ring (≤ cap; synchronizes the device)
+void mtp_gdump(const std::string& prefix, int cap);
+long mtp_gdump_rows();
 
 }  // namespace PLUS_NS

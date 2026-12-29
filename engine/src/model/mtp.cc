@@ -124,6 +124,10 @@ struct Mtp::Impl {
   float* SCR = nullptr;
   int* LRI = nullptr;
   bf16* UB = nullptr;
+  // P3244 mtp_lrcomp: the shortlist's logits in its order [S][kLrK] (LRV), both ranks' lists and logits after their
+  // row gather [S][2][kLrK] (CGI, CGV) — lr_expand writes the full logit rows from them
+  float *LRV = nullptr, *CGV = nullptr;
+  int* CGI = nullptr;
   static constexpr int kLrK = 1024;
   MoeMx* exm = nullptr;
   MoeMxScratch* mxsc = nullptr;
@@ -273,7 +277,7 @@ Mtp::~Mtp() {
                   (void*)P.IDX, (void*)P.CNT, (void*)P.IDS, (void*)P.TOK, (void*)P.norm_e, (void*)P.norm_h,
                   (void*)P.norm, (void*)P.attn_norm, (void*)P.ffn_norm, (void*)P.iqn_w, (void*)P.iqn_b, (void*)P.ikn_w,
                   (void*)P.ikn_b, (void*)P.lnorm, (void*)P.rbias, P.ws, (void*)P.SCR, (void*)P.LRI, (void*)P.UB,
-                  (void*)P.QH, (void*)P.OH})
+                  (void*)P.QH, (void*)P.OH, (void*)P.LRV, (void*)P.CGV, (void*)P.CGI})
     if (x) cudaFree(x);
   if (P.htok) cudaFreeHost(P.htok);
   if (P.hprb) cudaFreeHost(P.hprb);
@@ -412,36 +416,6 @@ void Mtp::upload(const Weights& W) {
     } else if (W.has("output_draft.weight")) {  // the drafter sidecar's NVFP4 copy of the checkpoint's BF16 head
       P.hdn = lb({"output_draft.weight"}, P.VH, kH, WMat::NVFP4);
       qlog::info("mtp", "draft head: NVFP4 W4A16 output_draft (the drafter sidecar)");
-      const char* lr = std::getenv(PLUS_ENV("DRAFT_LR"));
-      if (lr && *lr && patch::on(patch::mtp_lrhead)) {  // P3241: the factor's files (tools/draft_lowrank.py)
-        auto rd = [&](const std::string& f, size_t want) {
-          std::vector<uint8_t> v(want);
-          FILE* fh = std::fopen((std::string(lr) + "/" + f).c_str(), "rb");
-          if (!fh || std::fread(v.data(), 1, want, fh) != want || std::fgetc(fh) != EOF)
-            qlog::fail("mtp", "P3241: %s/%s: not %zu bytes", lr, f.c_str(), want);
-          std::fclose(fh);
-          return v;
-        };
-        int R = 0;
-        for (int r : {128, 192, 256, 320, 384, 512}) {
-          FILE* fh = std::fopen((std::string(lr) + "/lr_b.bin").c_str(), "rb");
-          if (!fh) break;
-          std::fseek(fh, 0, SEEK_END);
-          const long n = std::ftell(fh);
-          std::fclose(fh);
-          if (n == long(r) * kH * 2) R = r;
-        }
-        if (!R) qlog::fail("mtp", "P3241: %s/lr_b.bin: not [R][%d] bf16", lr, kH);
-        auto bv = rd("lr_b.bin", size_t(R) * kH * 2);
-        auto av = rd("lr_a.r" + std::to_string(P.R) + ".bin", size_t(P.VH) * R * 2);
-        P.lrb = lin_make(WMat::BF16, R, kH, bv.data(), nullptr);
-        P.lra = lin_make(WMat::BF16, P.VH, R, av.data(), nullptr);
-        P.SCR = dmalloc<float>(size_t(P.S) * P.VH), P.LRI = dmalloc<int>(size_t(P.S) * Impl::kLrK);
-        P.UB = dmalloc<bf16>(size_t(P.S) * R);
-        b += size_t(R) * (kH + P.VH) * 2 + size_t(P.S) * (P.VH * 4 + Impl::kLrK * 4 + R * 2);
-        qlog::info("mtp", "P3241 draft head shortlist: rank-%d factor (%s), top %d a rank, logits from output_draft's rows",
-                   R, lr, Impl::kLrK);
-      }
     } else {
       qlog::warn("mtp", "the pack has no output_draft (the drafter's 4-bit head copy): drafts use the target's head");
       P.head = kMtpHeadTarget;
@@ -462,7 +436,61 @@ void Mtp::upload(const Weights& W) {
   }
   CUDA_CHECK(cudaDeviceSynchronize());
   P.wbytes = b;
+  // P3241 (the test hook M5F_DRAFT_LR=<dir>): the factor's files at load — the server's own factor comes later
+  // (lr_load from Engine::draft_lr, server/lrbuild.py)
+  const char* lr = std::getenv(PLUS_ENV("DRAFT_LR"));
+  if (P.hdn.w && lr && *lr && patch::on(patch::mtp_lrhead)) {
+    const std::string why = lr_load(lr, true);
+    if (!why.empty()) qlog::fail("mtp", "P3241: %s", why.c_str());
+  }
 }
+
+std::string Mtp::lr_load(const std::string& dir, bool commit) {
+  auto& P = *p_;
+  if (!P.hdn.w) return "no NVFP4 draft head (the drafter sidecar's output_draft)";
+  if (P.lra.w) return "a factor is attached already";
+  auto size_of = [&](const std::string& f) {
+    FILE* fh = std::fopen((dir + "/" + f).c_str(), "rb");
+    if (!fh) return -1L;
+    std::fseek(fh, 0, SEEK_END);
+    const long n = std::ftell(fh);
+    std::fclose(fh);
+    return n;
+  };
+  int R = 0;
+  const long nb = size_of("lr_b.bin");
+  for (int r : {128, 192, 256, 320, 384, 512})
+    if (nb == long(r) * kH * 2) R = r;
+  if (!R) return dir + "/lr_b.bin: " + (nb < 0 ? std::string("missing") : "not [R][" + std::to_string(kH) + "] bf16");
+  const std::string fa = "lr_a.r" + std::to_string(P.R) + ".bin";
+  if (size_of(fa) != long(P.VH) * R * 2) return dir + "/" + fa + ": not [" + std::to_string(P.VH) + "][" +
+                                                 std::to_string(R) + "] bf16";
+  if (!commit) return "";
+  std::string bad;
+  auto rd = [&](const std::string& f, size_t want) {
+    std::vector<uint8_t> v(want);
+    FILE* fh = std::fopen((dir + "/" + f).c_str(), "rb");
+    if (!fh || std::fread(v.data(), 1, want, fh) != want || std::fgetc(fh) != EOF) bad = dir + "/" + f + ": not read";
+    if (fh) std::fclose(fh);
+    return v;
+  };
+  auto bv = rd("lr_b.bin", size_t(R) * kH * 2);
+  auto av = rd(fa, size_t(P.VH) * R * 2);
+  if (!bad.empty()) return bad;
+  P.lrb = lin_make(WMat::BF16, R, kH, bv.data(), nullptr);
+  P.lra = lin_make(WMat::BF16, P.VH, R, av.data(), nullptr);
+  P.SCR = dmalloc<float>(size_t(P.S) * P.VH), P.LRI = dmalloc<int>(size_t(P.S) * Impl::kLrK);
+  P.UB = dmalloc<bf16>(size_t(P.S) * R);
+  P.LRV = dmalloc<float>(size_t(P.S) * Impl::kLrK);  // (P3257 / P3258: the shortlist's values, the row gather's pieces)
+  P.CGV = dmalloc<float>(size_t(P.S) * 2 * Impl::kLrK), P.CGI = dmalloc<int>(size_t(P.S) * 2 * Impl::kLrK);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  P.wbytes += size_t(R) * (kH + P.VH) * 2 + size_t(P.S) * (P.VH * 4 + Impl::kLrK * 4 * 6 + R * 2);
+  qlog::info("mtp", "P3241 draft head shortlist: rank-%d factor (%s), top %d a rank, logits from output_draft's rows",
+             R, dir.c_str(), Impl::kLrK);
+  return "";
+}
+
+bool Mtp::lr_on() const { return p_->lra.w != nullptr; }
 
 size_t Mtp::weight_bytes() const { return p_->wbytes; }
 size_t Mtp::work_bytes() const { return p_->wkb; }
@@ -512,20 +540,57 @@ void Mtp::Impl::front(int M, int kind) {
 // (test-only, M5F_PROF_GDUMP=<path prefix>: the draft head's inputs g into a device ring of gd_cap() rows
 // (M5F_PROF_GDUMP_CAP, default 16,384) — draft() appends the rows since its last write to <prefix>.r<rank>.bin every 256
 // calls; rows for a PCA of the draft states, tools/draft_lowrank.py --states)
+// — or set at run time by mtp_gdump (server/lrbuild.py: P3241's factor built at the first start; "" stops it and frees
+// the ring)
 static bf16* g_gring = nullptr;
 static unsigned* g_gcnt = nullptr;
 static unsigned g_gwr = 0;  // (rows already in the file)
+static int g_gcap = -1;     // (-1: not read yet)
+static int g_grank = 0;     // (the ring's rank: its file name)
+static std::string g_gpath;
+static void gd_env() {
+  if (g_gcap >= 0) return;
+  const char* e = std::getenv(PLUS_ENV("PROF_GDUMP_CAP"));
+  g_gcap = e && *e ? std::max(1, std::atoi(e)) : 16384;
+  const char* p = std::getenv(PLUS_ENV("PROF_GDUMP"));
+  g_gpath = p && *p ? p : "";
+}
 static int gd_cap() {
-  static const int c = [] {
-    const char* e = std::getenv(PLUS_ENV("PROF_GDUMP_CAP"));
-    return e && *e ? std::max(1, std::atoi(e)) : 16384;
-  }();
-  return c;
+  gd_env();
+  return g_gcap;
 }
 static const char* gdump_path() {
-  static const char* p = std::getenv(PLUS_ENV("PROF_GDUMP"));
-  return p && *p ? p : nullptr;
+  gd_env();
+  return g_gpath.empty() ? nullptr : g_gpath.c_str();
 }
+
+long mtp_gdump_rows() {
+  if (!g_gcnt) return 0;
+  unsigned n = 0;
+  CUDA_CHECK(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaMemcpy(&n, g_gcnt, 4, cudaMemcpyDeviceToHost));
+  return std::min<long>(n, gd_cap());
+}
+
+void mtp_gdump(const std::string& prefix, int cap) {
+  gd_env();
+  CUDA_CHECK(cudaDeviceSynchronize());  // (no draft call in flight)
+  if (prefix.empty() && g_gring && !g_gpath.empty()) {  // off: the ring's rows not yet in the file appended first
+    const unsigned n = unsigned(mtp_gdump_rows());
+    if (n > g_gwr) {
+      std::vector<bf16> h(size_t(n - g_gwr) * kH);
+      CUDA_CHECK(cudaMemcpy(h.data(), g_gring + size_t(g_gwr) * kH, h.size() * 2, cudaMemcpyDeviceToHost));
+      const std::string f = g_gpath + ".r" + std::to_string(g_grank) + ".bin";
+      if (FILE* fh = std::fopen(f.c_str(), g_gwr ? "ab" : "wb")) std::fwrite(h.data(), 2, h.size(), fh), std::fclose(fh);
+    }
+  }
+  if (g_gring) CUDA_CHECK(cudaFree(g_gring));
+  if (g_gcnt) CUDA_CHECK(cudaFree(g_gcnt));
+  g_gring = nullptr, g_gcnt = nullptr, g_gwr = 0;
+  g_gpath = prefix;
+  if (cap > 0) g_gcap = cap;
+}
+
 
 void Mtp::Impl::head_step(int k, int B) {
   cudaStream_t s = st();
@@ -535,18 +600,22 @@ void Mtp::Impl::head_step(int k, int B) {
       CUDA_CHECK(cudaMalloc(&g_gring, size_t(gd_cap()) * kH * 2));
       CUDA_CHECK(cudaMalloc(&g_gcnt, 4));
       CUDA_CHECK(cudaMemset(g_gcnt, 0, 4));
+      g_grank = R;
     }
     gdump_rows(g, B, kH, g_gring, g_gcnt, gd_cap(), s);
   }
-  if (head == kMtpHeadDraft && hdn.w && lra.w && patch::on(patch::mtp_lrhead)) {  // P3241: the shortlist's logits
+  // (test-only, M5F_PROF_LRCHK in synchronized steps: the full head's rows beside the shortlist — the share of rows
+  // whose full argmax is in the shortlist, the full softmax mass the shortlist holds (T 1), and the largest logit
+  // difference at the shortlist relative to the row's largest |logit|; a [lrchk] line every 64 rows — reads LH: not with
+  // P3244)
+  static const bool chk = std::getenv(PLUS_ENV("PROF_LRCHK")) != nullptr;
+  const bool lr = head == kMtpHeadDraft && hdn.w && lra.w && patch::on(patch::mtp_lrhead);
+  const bool comp = lr && patch::on(patch::mtp_lrcomp) && !(chk && sync_mode());  // P3244
+  if (lr) {  // P3241: the shortlist's logits
     lin_forward(lrb, g, UB, B, s);
     lin_forward_f32(lra, UB, SCR, B, s);
-    lr_topsel(SCR, B, VH, kLrK, LRI, LH, s);
-    lr_rerank(hdn.w, hdn.s, hdn.gs, kH, g, kH, LRI, kLrK, B, LH, VH, s);
-    // (test-only, M5F_PROF_LRCHK in synchronized steps: the full head's rows beside the shortlist — the share of rows
-    // whose full argmax is in the shortlist, the full softmax mass the shortlist holds (T 1), and the largest logit
-    // difference at the shortlist relative to the row's largest |logit|; a [lrchk] line every 64 rows)
-    static const bool chk = std::getenv(PLUS_ENV("PROF_LRCHK")) != nullptr;
+    lr_topsel(SCR, B, VH, kLrK, LRI, comp ? nullptr : LH, s, patch::on(patch::mtp_lrsel));  // (P3243: on a cluster)
+    lr_rerank(hdn.w, hdn.s, hdn.gs, kH, g, kH, LRI, kLrK, B, LH, VH, s, comp ? LRV : nullptr);
     if (chk && sync_mode()) {
       static double n_rows = 0, hit = 0, mass = 0, dmax = 0;
       std::vector<float> full(size_t(B) * VH), mine(size_t(B) * VH);
@@ -580,8 +649,15 @@ void Mtp::Impl::head_step(int k, int B) {
   else qlinear(head == kMtpHeadDraft && !hd.empty() ? hd : *sh.head, kExl3Dec, g, B, kH, LH, s, ws);
   MTP_CHK(s, "mtp.head");
   float* lf = LF + size_t(k) * S * V;
-  const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
-  sh.comm->gather_rows(&pc, 1, B, s, false);
+  if (comp) {  // P3244: both ranks' lists and logits (8 KiB a row a rank), the full rows written here — the same bytes
+    const long long kb = (long long)kLrK * 4;
+    const AgPiece pc[2] = {AgPiece{LRI, CGI, kb, 2 * kb, 0, kb, int(kb)}, AgPiece{LRV, CGV, kb, 2 * kb, 0, kb, int(kb)}};
+    sh.comm->gather_rows(pc, 2, B, s, false);
+    lr_expand(CGI, CGV, kLrK, 2, B, VH, lf, V, s);
+  } else {
+    const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
+    sh.comm->gather_rows(&pc, 1, B, s, false);
+  }
   MTP_CHK(s, "mtp.logits_ag");
   sample_rows(lf, B, V, at<float>(I_TEMP), at<int>(I_TOPK), at<float>(I_TOPP), at<float>(I_MINP), at<uint64_t>(I_SEED),
               at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, PRB + size_t(k) * S, s);
@@ -1033,6 +1109,14 @@ void Mtp::rewind(int slot, long q) {
   if (slot < 0 || slot >= P.S) qlog::fail("mtp", "rewind: slot %d", slot);
   auto& z = P.sl[slot];
   if (z.next > q || (z.held && z.next >= q)) z.next = q, z.held = false;
+}
+
+void Mtp::hold(int slot, long pos, const bf16* h) {
+  auto& P = *p_;
+  if (slot < 0 || slot >= P.S || pos < 0) qlog::fail("mtp", "hold: slot %d at %ld", slot, pos);
+  CUDA_CHECK(cudaMemcpyAsync(P.pend + size_t(slot) * kH, h, kH * 2, cudaMemcpyDeviceToDevice, P.st()));
+  auto& z = P.sl[slot];
+  z.held = true, z.next = pos;
 }
 
 void Mtp::drop_graphs(bool keep_pinned) {

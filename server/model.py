@@ -2,6 +2,7 @@
 model-independent). A new engine fills in every MODEL: item from its docs/model.md and its engine binding. Import has
 no side effects, stdlib only."""
 import os
+import sys
 
 # the banner's engine name
 NAME = "Mistral-5-Flash"
@@ -41,6 +42,14 @@ PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a seque
 # grid from position 0; a cut elsewhere starts a chunk there and changes its bits), so a restored prefix and a fresh
 # read run the same chunks.
 CKPT_ALIGN = 64
+
+# MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): a
+# one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
+# several sequences by the position split (pages of 256 positions a rank: kernels/dsa kDsaPage, two partials folded) —
+# the same bits only while every key lies on rank 0 (engine/tests/pack_check.py at world 2: prompts of 43 / 50 rows
+# packed = alone; 700 / 4,800 differ). The short prompts a burst brings (sparkDash's decode prompts, a chat's first
+# turn) share one step; longer ones are read alone
+PACK_MAX_POS = 256
 
 # MODEL: engine binding methods (no arguments) called after eng.init, in this order, before draft_init and the KV pool
 # — through the command link on rank 0 (the other ranks replay them); e.g. host-resident tables, a second weight set.
@@ -138,6 +147,37 @@ def verify_note(S):
     return "verify lengths by the round-cost table (drafter rule 12-13)"
 
 
+class _Eng:
+    """wrap's engine: every call forwarded, except draft_init — after it, P3241's factor attached or made
+    (server/lrbuild.py), on every rank in step"""
+
+    def __init__(self, eng, rank, S):
+        self._eng, self._rank, self._S = eng, rank, S
+
+    def __getattr__(self, name):
+        v = getattr(self._eng, name)
+        setattr(self, name, v)  # (the next lookup: a plain attribute)
+        return v
+
+    def draft_init(self, kind, args):
+        f = self._eng.draft_init(kind, args)
+        import lrbuild
+        main = sys.modules.get("__main__")
+        md = getattr(getattr(main, "a", None), "model", None) or \
+            "/models/" + os.path.basename(str(self._S["paths"]["weights"]).rstrip("/"))  # (server/main.py --model)
+        lrbuild.run(self._eng, self._rank, self._S, md)
+        return f
+
+
+def wrap(eng, rank, S):
+    """MODEL (server/main.py): the engine calls of every rank through _Eng (P3241's factor at draft_init)"""
+    return _Eng(eng, rank, S)
+
+
+# MODEL (control.py): rank 0's log lines ./start.sh shows while it waits — the first start's factor (server/lrbuild.py)
+START_PROGRESS = r"^(.\[36m)?\[lr\]"
+
+
 def init_extra(S):
     """init's cfg.extra: serve.model.toml [model] graph_cap (step graphs kept, the bound on graph memory after start),
     idx_ws_mib (the indexer's select workspace). S None (tests): serve.model.toml's defaults, and their server.fitq_act
@@ -212,13 +252,26 @@ DRAFTER_RELEASE = ("Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-draf
                                                         "2e0a419e709df2191c0f6efa852171d43345826ca6a5d206fa2a4c6aadc97e9f"),
                     "drafter.json": (4814, "1bcbc7d6f4fae0153f793af8eacf7e5eaa84fc6023d7dadcfa0c13f9abb0a457")})
 # (repo, revision, file → (bytes, sha256) as its SHA256SUMS)
+# P3241's draft factor for that sidecar (server/lrbuild.py: tools/draft_lowrank.py --rank 256 over the calibration
+# replies' draft states, C–D 12-29), published beside it in lr256/: ./start.sh download puts it into paths.weights/lr256/
+# (download_extra); a first start without it in its cache takes it from there, else fetches it from the repo, else makes
+# it. (repo, revision, folder, file → (bytes, sha256), the drafter.json sha256 it was made for)
+LR_RELEASE = (DRAFTER_RELEASE[0], "6468899c59a7f63ecc72f808d2456c279617ab67", "lr256",
+              {"lr.json": (300, "8b8e301d7db03612bb3c54493e23865d3bca6beed78de83aa2142eb32573ecb2"),
+               "lr_a.r0.bin": (67108864, "32a6fa4af2c98c3e2e28721ccff55df62c3a5194cd33f0d73ab3d9b81ab4547c"),
+               "lr_a.r1.bin": (67108864, "993f6b49b8e0f19d780670005e44a0e53d9b6892bfdd890ae2aa3fa2915698a5"),
+               "lr_b.bin": (2883584, "88f266f57434e414aefa60cd1ebf384304d5aa2d1a75ffd1447c87b544152167")},
+              DRAFTER_RELEASE[2]["model-drafter-nvfp4.safetensors"][1])
 
 
 def download_extra(S):
     """./start.sh download (server/control.py download_hook): the drafter sidecar's two files (DRAFTER_RELEASE) into
-    the checkpoint folder. → [(repo, revision, file, dest relative to the checkpoint folder, sha256)]"""
+    the checkpoint folder, its draft factor (LR_RELEASE) into its lr256/. → [(repo, revision, file, dest relative to the
+    checkpoint folder, sha256)]"""
     repo, rev, files = DRAFTER_RELEASE
-    return [(repo, rev, f, f, sha) for f, (_, sha) in files.items()]
+    lr_repo, lr_rev, sub, lr_files, _ = LR_RELEASE
+    return [(repo, rev, f, f, sha) for f, (_, sha) in files.items()] + \
+        [(lr_repo, lr_rev, f"{sub}/{f}", f"{sub}/{f}", sha) for f, (_, sha) in lr_files.items()]
 
 # ./start.sh --ablit (server/control.py): the ablit variant — paths.weights = <serving folder>-ablit: every file of the
 # serving folder (the pack + the drafter sidecar) as a hard link + the ablit sidecar (model-ablit-r1.safetensors +

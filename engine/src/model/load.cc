@@ -189,6 +189,7 @@ struct Loader {
     g.db = lin({a + "w_decay.weight", a + "w_beta.weight"}, true, PF12_DB);
     if (g.db.n != kGdpDB || g.db.k != kH) qlog::fail("load", "%s: [w_decay ‖ w_beta] %d × %d", a.c_str(), g.db.n, g.db.k);
     g.wo = x3(a + "wo", kGdpCore, kH);
+    g.wo.f.a8d = true;  // (P1440 fitq_a8d's linears: gdp.wo, the latent up, the shared w1 / w2 — read only with it)
     g.wo_r1 = r1(a + "wo", kGdpCore, kH);
     g.core = gdp_upload(W, sub);
     bytes += size_t(kGdpQKV) * 4 * 2 + kGdpCore * 2 + 128;
@@ -216,6 +217,7 @@ struct Loader {
       m.rsplit = true;
     }
     m.up = x3(p + "routed_expert_up_proj", kMoeLatent, kH);
+    m.up.f.a8d = true;  // (P1440; the halves below too)
     if (m.up.fitq()) {  // P4870 (load.h MoeW::usplit): the layout always; the patch picks the calls
       fitq_split_cols(m.up, kH / 2, m.uh);
       m.usplit = true;
@@ -225,6 +227,7 @@ struct Loader {
     if (shortcut) m.sc_norm = bf(p + "shortcut_moe_pre_norm.weight", kH);
     m.sh1 = x3(p + "shared_experts.w1", kH, kSharedHidden / 2);
     m.sh2 = x3(p + "shared_experts.w2", kSharedHidden / 2, kH);
+    m.sh1.f.a8d = m.sh2.f.a8d = true;  // (P1440)
     m.sh2_r1 = r1(p + "shared_experts.w2", kSharedHidden / 2, kH);
     if (!m.rsplit && (m.router.n != kExperts || m.router.k != kH))
       qlog::fail("load", "%s: router %d × %d", p.c_str(), m.router.n, m.router.k);

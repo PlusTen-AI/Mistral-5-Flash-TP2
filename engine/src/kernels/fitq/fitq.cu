@@ -36,7 +36,17 @@ FitqModel fitq_model() {
   m.pdl = patch::on(patch::exl3_pdl);
   m.a8 = g_fitq_a8 || patch::on(patch::fitq_dec_a8);  // (P4863: the decode kinds too — a8_pf keeps the prompt's)
   m.dk = patch::on(patch::fitq_dk);
+  // P1411 / P1421 / P1430 (Muse Glimmer's, common): gemm_wc on dense.w1 and q | k | v (≥ 64 blocks on ≥ 4 splits),
+  // and the head (rot_out 1, 131072 outputs a rank) by gemm_wc pieces at ≤ 40 rows — the same bits; Glimmer's dk64 /
+  // dkf / dcs / dsw stay off (slower on Flash's narrow calls: dsa.iq, sh.w1 / w2 past 16 rows — mg15-spd u9-flat.log)
+  m.dws = patch::on(patch::fitq_dws), m.wseq = patch::on(patch::fitq_wseq), m.whd = patch::on(patch::fitq_whd);
   m.a8_pf = g_fitq_a8_pf;
+  // P1440 fitq_a8d (lossy, off): the small linears' decode kinds A8 by gemm8d, the A8 operand from the fp32 x_rot
+  // (FORMAT.md §4, Mia's — Muse Glimmer's a8_xr) for every A8 call then
+  m.a8d = patch::on(patch::fitq_a8d);
+  m.a8_xr = m.a8d;
+  m.a8p = m.a8d && patch::on(patch::fitq_a8p);  // (P1441: the shared expert's pair — layer.cc mlp_ops)
+  m.tune = patch::on(patch::tune);  // (P900: gemm8d's picks from model/tune_table.h, kFitqA8)
   m.pf8n = patch::on(patch::fitq_pf8n);
   m.pf_res = patch::on(patch::fitq_pf_res) ? kPfRes : 0;
   return m;

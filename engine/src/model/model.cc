@@ -271,7 +271,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 #endif
   weights_done(w_);  // (the shards' pages dropped: GB10's device memory comes out of the same pool)
   build_program();
-  prog_.init(pc_.get(), s_, {16, 16, 8, 3, 230});
+  // P350 windows 0 / 1 / 2 (run_step) at 4 MiB, 3 µs, 230 GB/s — A–B 12-29 m5f-r3-async g2 (step_prof --ab, one load,
+  // verify 1 / 2 / 4 / 8 rows): 16 MiB each 36.65 / 42.74 / 48.36 / 64.96 ms → 4 MiB 34.92 / 41.72 / 47.27 / 63.67
+  // (off 35.82 / 42.52 / 48.43 / 64.28; 2 or 8 MiB, or windows 1 / 2 at 0, no better): a window larger than what a
+  // collective's wait hides competes with the next ops for DRAM
+  prog_.init(pc_.get(), s_, {4, 4, 4, 3, 230});
   cache_->streams({s_});
   hist_.assign(c_.slots, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -374,7 +378,9 @@ bool Engine::has_drafter() const {
 // P4870 moe_lat_mix's plan-time part (layer.cc: o.weights; the step adds !prefill_): it needs P4670's SF re-type and
 // P4860's DSA wo gather
 bool Engine::lat_mix_on() const {
-  return lat_ok_ && patch::on(patch::moe_lat_mix) && patch::on(patch::moe_join) && patch::on(patch::dsa_wsplit);
+  // (P4949: its experts joined before ar.mix — the mixer's all-reduce there needs P4931; off: no P4930 steps)
+  return lat_ok_ && patch::on(patch::moe_lat_mix) && patch::on(patch::moe_join) && patch::on(patch::dsa_wsplit) &&
+         (!patch::on(patch::moe_lat_side) || patch::on(patch::ar_wres));
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------
@@ -585,8 +591,15 @@ void Engine::run_step() {
         M <= kDecMaxRows) {
       mode = kDec;
       pm.l2pf = patch::on(patch::l2pf);
+      // P350's budgets "w0,w1,w2 MiB[,delay µs[,GB/s]]" (read each decode step; in the graph key below): window 0 the
+      // collectives' default, 1 the async ones (P4932 / P4933's moe.rx, dsa.qx), 2 those whose window spans the routed
+      // experts (a GDP + MoE block's mixer all-reduce, a DSA block's wo gather) — layer.cc PColl::window
+      if (pm.l2pf) prog_.l2().configure(std::getenv(PLUS_ENV("L2PF")));
+      // the async pass (core/program PMode::async): the collectives whose PColl::async holds (P4932 / P4933) take tickets
+      pm.async = true;
       pm.sides = patch::on(patch::moe_route_side) || patch::on(patch::dsa_idx_side) ||
-                 patch::on(patch::shared_side);  // (P4681 / P4682 / P4683's side ops;
+                 patch::on(patch::shared_side) || patch::on(patch::moe_mix_side) ||
+                 patch::on(patch::moe_lat_side);  // (P4681 / P4682 / P4683's side ops;
       // each op's own gate keeps it on main when its patch is off)
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (prefill_ && B == 1 && M >= 1024 && !nv_ && patch::on(patch::pf_lanes)) {
@@ -615,6 +628,7 @@ void Engine::run_step() {
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
+  rx_late_ = mode == kDec && patch::on(patch::moe_rx_async) && !lat_mix_on();  // (P4932: layer.cc's moved moe.route)
   // lane sub-steps (one sequence)
   ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
   if (mode == kLanes)
@@ -667,6 +681,11 @@ void Engine::run_step() {
   chk_begin(s_);
   // P4870: this step's form (layer.cc; decode / verify only — a prompt step keeps the base form)
   lat_mix_ = !prefill_ && lat_mix_on();
+  // P4937: the experts' partial into SF's tail needs P4670, its join at ar.ffn P4931 (the FFN's all-reduce there);
+  // P4681 has its own routing side ops, P4930 its own experts' place
+  mx_ = !prefill_ && patch::on(patch::moe_mix_side) && patch::on(patch::moe_join) && patch::on(patch::ar_wres) &&
+        !patch::on(patch::moe_route_side) && !lat_mix_;
+  if (mx_) rx_late_ = false;  // (P4932's moved route: the experts read its output)
   // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial;
   // P4870: shared ‖ the up) · P4870: the GDP + MoE blocks' U (UL: mixer output ‖ the experts' latent partial)
   prog_.set_row(b_->bSF, long(lat_mix_ ? kSfUp : patch::on(patch::moe_join) ? kSfJoin : kHidden) * 2);
@@ -674,7 +693,8 @@ void Engine::run_step() {
   const auto& P = prog_.plan(M, pm);
   prof_hooks(1, !prefill_ && verify_);
   if (graph) {
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_)},
+    const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_), pid},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
@@ -893,7 +913,62 @@ void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   if (draft) draft(q);
 }
 
-bool Engine::ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+bool Engine::ckpt_save(int slot, int id) {
+  last_.erase(id);
+  return cache_->ckpt_save(slot, id, hist_.at(slot), s_);
+}
+
+// server.checkpoint_resend (model.h): the state after a prompt's LAST step + its held last row's hidden
+bool Engine::last_save(int slot, int id) {
+  last_.erase(id);
+  if (slot < 0 || slot >= c_.slots) qlog::fail("ckpt", "last_save: slot %d", slot);
+  const long L = hist_.at(slot);
+  if (L < 1 || hold_pos_.at(slot) != L - 1 || !has_drafter()) {  // (no held prompt row: not right after its LAST step)
+    cache_->ckpt_drop(id);
+    return false;
+  }
+  if (!cache_->ckpt_save(slot, id, L, s_)) return false;
+  std::vector<bf16> h(kHidden);
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), hold_ + size_t(slot) * kHidden, kHidden * 2, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  last_[id] = {L, std::move(h)};
+  return true;
+}
+
+long Engine::last_load(int slot, int id) {
+  const auto it = last_.find(id);
+  if (slot < 0 || slot >= c_.slots || it == last_.end() || cache_->ckpt_pos(id) != it->second.first ||
+      cache_->ckpt_slot(id) != slot)
+    return -1;
+  const long L = it->second.first;
+  const long q = ckpt_restore(slot, id);
+  if (q < 0) return q;
+  if (q != L) qlog::fail("ckpt", "last_load: buffer %d restored at %ld, saved at %ld", id, q, L);
+  // the held row as the LAST step left it: Engine's (mtp_after_step) and the drafter's (Mtp::feed)
+  bf16* hr = hold_ + size_t(slot) * kHidden;
+  CUDA_CHECK(cudaMemcpyAsync(hr, it->second.second.data(), kHidden * 2, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  hold_pos_[slot] = L - 1;
+#if M5F_MTP
+  if (mtp_) mtp_->hold(slot, L - 1, hr);
+#endif
+  // logit row 0: the step's head op (layer.cc head.lm) on that one row — the gathered row, qlinear's decode chain
+  // (a row's logits whatever R), the vocabulary halves gathered — then the step's tail
+  Bufs& b = *b_;
+  CUDA_CHECK(cudaMemcpyAsync(b.HR, hr, kHidden * 2, cudaMemcpyDeviceToDevice, s_));
+  qlinear(W_.head, kExl3Dec, b.HR, 1, kHidden, b.LOGH, s_, ews(0));
+  vpart_ = false;
+  const long hw = long(kVocabHalf) * 4;
+  const AgPiece pp{b.LOGH, b.LOG, hw, 2 * hw, 0, hw, int(hw)};
+  comm_->all_gather_rows(&pp, 1, 1, s_);
+  lr_.assign(1, 0), rslot_.assign(1, slot), R_ = 1;
+  tok_tail();
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+#if M5F_MTP
+  if (mtp_) CUDA_CHECK(cudaDeviceSynchronize());  // (the drafter's stream: its held row copied before its next draft)
+#endif
+  return L;
+}
 
 // server.checkpoint_inside: this step's save (model.h ckpt_inside). Refused — buffer q.id emptied — unless the step is
 // a prompt piece of q.slot's sequence alone with P146 and d (q.at rounded down to kCiAlign) lies in its rows'
@@ -903,6 +978,7 @@ void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::ve
   const long d = q.at - q.at % kCiAlign;
   const bool one = slot.size() == 1 && slot[0] == q.slot;
   const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
+  last_.erase(q.id);
   if (!(one && prefill && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
       !cache_->ckpt_save(q.slot, q.id, d, s_)) {
     cache_->ckpt_drop(q.id);
@@ -975,6 +1051,24 @@ std::vector<double> Engine::mem_free() {
                patch::on(patch::graph_cache) ? c_.graph_cap : 32, graphs_.made(), graphs_.made() - long(graphs_.held()));
   }
   return f;
+}
+
+std::string Engine::draft_lr(const std::string& dir, long tag) {
+  std::string why = "no drafter";
+#if M5F_MTP
+  if (mtp_) why = dir.empty() ? "no factor files" : mtp_->lr_load(dir, false);
+#endif
+  const auto ok = all_ranks(*comm_, why.empty() ? 1.f : 0.f, s_);
+  const auto tg = all_ranks(*comm_, float(tag & 0xffffff), s_);
+  for (size_t r = 0; r < ok.size(); r++)
+    if (ok[r] < 0.5) return why.empty() ? "rank " + std::to_string(r) + ": no factor files of its own" : why;
+#if M5F_MTP
+  why = mtp_->lr_load(dir, true);
+  if (!why.empty()) qlog::fail("mtp", "P3241: %s (after every rank checked its files)", why.c_str());
+#endif
+  if (*std::min_element(tg.begin(), tg.end()) != *std::max_element(tg.begin(), tg.end()))
+    qlog::warn("mtp", "rank%d · P3241: the ranks' factors differ (each built from its own draft states)", c_.rank);
+  return "";
 }
 
 double Engine::mem_reclaim(const std::function<void()>& also) {

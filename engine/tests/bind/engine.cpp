@@ -596,6 +596,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"),
         py::arg("copies"), nogil());  // *opt* decode.copy_shared
   m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
+  // tests (engine/tests/pack_check.py): the logit rows the last step — or last_load — left for spec_begin
+  m.def("last_logits", []() { return rows_out(g_e->step_logits(), g_e->logit_rows_last()); }, nogil());
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
   m.def("spec_verified", []() { return g_spec ? g_spec->verified : std::vector<int>{}; });
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
@@ -633,6 +635,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::gil_scoped_release nogil;
     spec_mask(s, v);
   }, py::arg("slot"), py::arg("mask"));
+  // P3241's factor at the first start (server/lrbuild.py): the draft states' dump on / off, its rows, the factor attached
+  // on every rank or none (a collective)
+  m.def("draft_gdump", [](const std::string& prefix, int cap) { mtp_gdump(prefix, cap); }, nogil());
+  m.def("draft_gdump_rows", []() { return mtp_gdump_rows(); }, nogil());
+  m.def("draft_lr", [](const std::string& dir, long tag) { return g_e->draft_lr(dir, tag); }, nogil());
   m.def("draft_at", &draft_at, py::arg("slot"), py::arg("last"), py::arg("pos"), py::arg("n") = 0, nogil());
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
@@ -656,6 +663,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("ckpt_share", [](int d, int id) { g_sq.erase(d), g_first.erase(d); return g_e->ckpt_share(d, id); }, nogil());
   m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
+  // *opt* server.checkpoint_resend (docs/iface.md §1.2): right after a prompt's LAST step (before spec_begin) its state
+  // at the prompt's end + the held last row (model.h last_save); last_load restores it with logit row 0 as that step
+  // left it — spec_begin(slot, …, lrow 0) next, as after the cold read's step
+  m.def("last_save", [](int s, int id) { return g_e->last_save(s, id); }, nogil());
+  m.def("last_load", [](int s, int id) {
+    const long q = g_e->last_load(s, id);
+    if (q >= 0) g_sq.erase(s), g_first.erase(s);
+    return q;
+  }, nogil());
   m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
   m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
   m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });

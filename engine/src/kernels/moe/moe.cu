@@ -224,16 +224,13 @@ __device__ __forceinline__ float tl_exp(float x) {
 }
 __device__ __forceinline__ float tl_sigmoid(float x) { return div_full(1.0f, __fadd_rn(1.0f, tl_exp(-x))); }
 
-// a warp a row; lane holds experts 16·lane + j (j < 16, four 16-B loads). PDL (P380 dec_pdl): P380's entry first
-template <bool PDL = false>
-__global__ void __launch_bounds__(128) k_route(const float* __restrict__ lg, int ldl, const float* __restrict__ bias,
-                                               int M, int* __restrict__ ids, float* __restrict__ w) {
-  if constexpr (PDL) p380::enter();
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  if (row >= M) return;
+// one row by a warp: lane holds experts 16·lane + j (j < 16, four 16-B loads from lpf: its 16 logits) → slot `lane`'s
+// expert id and weight (lanes < kTK; every lane takes part in the shuffles)
+__device__ __forceinline__ void route_row(const float* __restrict__ lpf, const float* __restrict__ bias, int lane,
+                                          int& id_out, float& w_out) {
   float s[16];
   uint32_t key[16];
-  const float4* lp = reinterpret_cast<const float4*>(lg + size_t(row) * ldl + 16 * lane);
+  const float4* lp = reinterpret_cast<const float4*>(lpf);
   const float4* bp = reinterpret_cast<const float4*>(bias + 16 * lane);
 #pragma unroll
   for (int q = 0; q < 4; q++) {
@@ -256,10 +253,33 @@ __global__ void __launch_bounds__(128) k_route(const float* __restrict__ lg, int
   float t = lane < kTK ? sv : 0.f;
 #pragma unroll
   for (int o = 8; o > 0; o >>= 1) t = __fadd_rn(t, __shfl_xor_sync(0xffffffffu, t, o));
-  if (lane < kTK) {
-    ids[size_t(row) * kTK + lane] = id;
-    w[size_t(row) * kTK + lane] = __fmul_rn(div_full(sv, t), kMoeRoutedScale);
-  }
+  id_out = id;
+  w_out = lane < kTK ? __fmul_rn(div_full(sv, t), kMoeRoutedScale) : 0.f;
+}
+// a warp a row (route_row). PDL (P380 dec_pdl): P380's entry first
+template <bool PDL = false>
+__global__ void __launch_bounds__(128) k_route(const float* __restrict__ lg, int ldl, const float* __restrict__ bias,
+                                               int M, int* __restrict__ ids, float* __restrict__ w) {
+  if constexpr (PDL) p380::enter();
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (row >= M) return;
+  int id;
+  float wv;
+  route_row(lg + size_t(row) * ldl + 16 * lane, bias, lane, id, wv);
+  if (lane < kTK) ids[size_t(row) * kTK + lane] = id, w[size_t(row) * kTK + lane] = wv;
+}
+// P4901 moe_router_pair: the same rows from the router's two halves (lanes 0 … 15 lo, 16 … 31 hi; ldh each)
+template <bool PDL = false>
+__global__ void __launch_bounds__(128) k_route_h(const float* __restrict__ lo, const float* __restrict__ hi, int ldh,
+                                                 const float* __restrict__ bias, int M, int* __restrict__ ids,
+                                                 float* __restrict__ w) {
+  if constexpr (PDL) p380::enter();
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (row >= M) return;
+  int id;
+  float wv;
+  route_row((lane < 16 ? lo : hi) + size_t(row) * ldh + 16 * (lane & 15), bias, lane, id, wv);
+  if (lane < kTK) ids[size_t(row) * kTK + lane] = id, w[size_t(row) * kTK + lane] = wv;
 }
 
 // ---- latent RMSNorm1536 (Mistral 5 Nano k_latent_norm at 768 → 1536): a warp a row, lane l holds columns 256i + 8l … +7
@@ -347,6 +367,107 @@ struct PlanOut {
   __device__ __forceinline__ void pair(int m, int p) const { members[m] = p; }
 };
 
+// ---- P4900 moe_route_plan: the routing and the dec kind's plan in one CTA of kNE threads ---------------------------------
+// Warp w routes rows w, w + 16, … (route_row: k_route's / k_route_h's arithmetic); after the barrier the CTA's own ids
+// (kept in shared memory too) are counted per expert (shared atomics: order-free — plan_count's counts) and placed by
+// moe_common plan_place's code at PC = 1, chunk 0 (hist[0] = those counts): the same items / info / members as
+// plan_count<kNE, 1, true> + plan_place<kNE, kRowsDec, 1, true> over these ids. TWO: logits as the router's halves.
+template <bool PDL, bool TWO>
+__global__ void __launch_bounds__(kNE) k_route_plan(const float* __restrict__ lo, const float* __restrict__ hi, int ld,
+                                                    const float* __restrict__ bias, int M, int* __restrict__ ids,
+                                                    float* __restrict__ w, PlanOut<kRowsDec> out) {
+  constexpr int E = kNE, NP = kRowsDec, NW = E / 32;
+  __shared__ int s_ids[kMoeDecMax * kTK];
+  __shared__ int cnt[E];
+  __shared__ uint16_t h[NW][E];  // (plan_place's) a sub-chunk's counts, then its bases inside the chunk's
+  __shared__ int s_off[E], s_wc[NW], s_wn[NW], s_wa[NW];
+  if constexpr (PDL) p380::enter();
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int P = M * kTK;
+  cnt[tid] = 0;
+  for (int row = warp; row < M; row += NW) {
+    const float* lp = TWO ? (lane < 16 ? lo : hi) + size_t(row) * ld + 16 * (lane & 15) : lo + size_t(row) * ld + 16 * lane;
+    int id;
+    float wv;
+    route_row(lp, bias, lane, id, wv);
+    if (lane < kTK) {
+      ids[size_t(row) * kTK + lane] = id, w[size_t(row) * kTK + lane] = wv;
+      s_ids[row * kTK + lane] = id;
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < P; i += E) {  // (plan_count, Check)
+    const int e = s_ids[i];
+    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+  }
+  __syncthreads();
+  // plan_place at cb = 0 of PC = 1: base 0, the expert's total c = its count
+  const int base = 0, c = cnt[tid];
+  const int nt = (c + NP - 1) / NP, ia0 = c > 0;
+  int ic = c, in = nt, ia = ia0;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int x = __shfl_up_sync(0xffffffffu, ic, o), y = __shfl_up_sync(0xffffffffu, in, o),
+              z = __shfl_up_sync(0xffffffffu, ia, o);
+    if (lane >= o) ic += x, in += y, ia += z;
+  }
+  if (lane == 31) s_wc[warp] = ic, s_wn[warp] = in, s_wa[warp] = ia;
+  for (int i = tid; i < NW * E / 2; i += E) reinterpret_cast<uint32_t*>(&h[0][0])[i] = 0;
+  __syncthreads();
+  {
+    int bc = 0, bn = 0, ba = 0;
+    for (int v = 0; v < warp; v++) bc += s_wc[v], bn += s_wn[v], ba += s_wa[v];
+    const int oc = bc + ic - c, on = bn + in - nt, oa = ba + ia - ia0;
+    s_off[tid] = oc + base;
+    out.expert(tid, c, oc, nt, on, oa);
+    if (tid == E - 1) out.total(oc + c, on + nt, oa + ia0);
+  }
+  const int b0 = 0, b1 = P;
+  const int sub = (b1 - b0 + NW - 1) / NW, s0 = min(b1, b0 + warp * sub), s1 = min(b1, s0 + sub);
+  constexpr int U = 4;
+  auto fetch = [&](int i0, int (&v)[U]) {
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int i = i0 + 32 * u + lane;
+      v[u] = i < s1 ? s_ids[i] : -1 - lane;  // idle lanes: distinct negatives, alone in their match group
+      if (v[u] < 0 || v[u] >= E) v[u] = -1 - lane;  // (Check: [0, E) only)
+    }
+  };
+  for (int i0 = s0; i0 < s1; i0 += 32 * U) {
+    int v[U];
+    fetch(i0, v);
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const unsigned mask = __match_any_sync(0xffffffffu, v[u]);
+      if (v[u] >= 0 && lane == __ffs(mask) - 1) h[warp][v[u]] += __popc(mask);
+      __syncwarp();
+    }
+  }
+  __syncthreads();
+  {
+    int run = s_off[tid];
+    for (int v = 0; v < NW; v++) {
+      const int x = h[v][tid];
+      h[v][tid] = uint16_t(run - s_off[tid]);
+      run += x;
+    }
+  }
+  __syncthreads();
+  for (int i0 = s0; i0 < s1; i0 += 32 * U) {
+    int v[U];
+    fetch(i0, v);
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int i = i0 + 32 * u + lane;
+      const unsigned mask = __match_any_sync(0xffffffffu, v[u]);
+      if (v[u] >= 0) out.pair(s_off[v[u]] + h[warp][v[u]] + __popc(mask & ((1u << lane) - 1u)), i);
+      __syncwarp();
+      if (v[u] >= 0 && lane == __ffs(mask) - 1) h[warp][v[u]] += __popc(mask);
+      __syncwarp();
+    }
+  }
+}
+
 // ---- experts ----------------------------------------------------------------------------------------------------------
 // expert e's table entry: x / y = its packed w1 / w2 word offsets, z = k2 of w1 | k2 of w2 << 8 | n_e << 16, w = the
 // offset of its n_e values in svh1 / suh2
@@ -372,6 +493,12 @@ struct ExpArgs {
   int pf = 0;          // P4685 moe_dec_l2pf: the FITQ decode GEMMs' L2 prefetch (gemm_dec)
   int xtok;            // a FITQ layer's A16 prompt chunk: xh by token (k_rot_t — the layer's one σ_in1: a token's
                        // members have the same operand row), read by k_fpf's up at the member's token
+  // P4902 moe_comb_down (the dec kind's down: gemm_dec comb_tail): the combine's inputs and output, the (row, column
+  // block) counters (null: the combine is k_comb's)
+  const float* cw = nullptr;  // [M][10] the routing weights
+  void* cout = nullptr;       // [M][cld] the partial (bf16, or fp32 when cf32)
+  int cld = 0, cf32 = 0;
+  int* cctr = nullptr;        // [kMoeDecMax][kLat / 256], 0 between calls
 };
 
 // xh row m − m0 = the rotation of member m's row with its expert's suh1 (CTA = a member, warp = 3 of the 12 128-blocks)
@@ -406,6 +533,7 @@ struct DecSm {
   int rm[16], rp[16];
   size_t ra[16];
   float ey[16][kEyS];
+  int crow[16], cn;  // (P4902: the rows this CTA combines)
 };
 // the chain of one warp over NG groups (DSV4.1 chain_dec; D a batch: weights and operands of the next batch in flight
 // under this one): acc[tile n][n8 half h] += A (rows g, g + 8 at x0 / x1, k = (group · KT + kk) · 16) × the group's tile.
@@ -485,6 +613,48 @@ __device__ __forceinline__ void chain_dec(int ng, const uint32_t* wg, size_t kSt
 // CTA of an odd number of 128-blocks: warps 4 … 7) loads and multiplies nothing. mr: the member range the operand rows
 // hold. ne / vo: the expert's hidden on this rank and its svh1 / suh2 offset. NF = kNi: the expert is the widest (ne =
 // kNi, the fixed-width kernel's constants — its code); NF = 0: ne at run time.
+// P4902 moe_comb_down: the combine in the down's CTAs (no k_comb launch). After a CTA's rows of column block nb are in
+// y (each thread's stores fenced, then the CTA's barrier), a counter a (row, block) counts the row's slots done; the CTA
+// whose count completes a row (its valid slots: k_comb's) fences again and combines that row's 256 columns of the block
+// — k_comb's chain (the fma over the slots in slot order from 0, ids outside [0, 512) skipped, one store), y read past
+// L1 — and sets the counter back to 0 for the next call. A row with no valid slot is never written (the route gives
+// every row 10). The same values in the same order: k_comb's bits.
+__device__ __forceinline__ void comb_tail(const ExpArgs& a, DecSm& sm, int nb) {
+  constexpr int NB = kLat / 256;
+  __threadfence();
+  if (threadIdx.x == 0) sm.cn = 0;
+  __syncthreads();
+  if (threadIdx.x < 16 && sm.rm[threadIdx.x] >= 0) {
+    const int t = sm.rp[threadIdx.x] / kTK;
+    int need = 0;
+#pragma unroll
+    for (int k = 0; k < kTK; ++k) {
+      const int e = a.ids[size_t(t) * kTK + k];
+      need += e >= 0 && e < kNE;
+    }
+    if (atomicAdd(a.cctr + t * NB + nb, 1) == need - 1) sm.crow[atomicAdd(&sm.cn, 1)] = t;
+  }
+  __syncthreads();
+  const int n = sm.cn;
+  if (n == 0) return;
+  __threadfence();
+  for (int j = int(threadIdx.x) >> 6; j < n; j += 4) {
+    const int t = sm.crow[j], c = nb * 256 + 4 * (threadIdx.x & 63);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < kTK; ++k) {
+      const int e = a.ids[size_t(t) * kTK + k];
+      if (e < 0 || e >= kNE) continue;
+      const float wk = a.cw[size_t(t) * kTK + k];
+      const float4 d = __ldcg(reinterpret_cast<const float4*>(a.y + (size_t(t) * kTK + k) * kLat + c));
+      acc[0] = __fmaf_rn(wk, d.x, acc[0]), acc[1] = __fmaf_rn(wk, d.y, acc[1]);
+      acc[2] = __fmaf_rn(wk, d.z, acc[2]), acc[3] = __fmaf_rn(wk, d.w, acc[3]);
+    }
+    if (a.cf32) st4(static_cast<float*>(a.cout) + size_t(t) * a.cld + c, acc);
+    else st4(static_cast<bf16*>(a.cout) + size_t(t) * a.cld + c, acc);
+  }
+  if ((int)threadIdx.x < n) a.cctr[sm.crow[threadIdx.x] * NB + nb] = 0;
+}
 template <int K2, bool UP, int NF>
 __device__ __forceinline__ void gemm_dec(const ExpArgs& a, const int2 mr, const int4 it, const uint32_t* wm, int ne_,
                                          uint32_t vo, DecSm& sm) {
@@ -557,6 +727,8 @@ __device__ __forceinline__ void gemm_dec(const ExpArgs& a, const int2 mr, const 
       }
     }
   }
+  if constexpr (!UP)
+    if (a.cctr) comb_tail(a, sm, nb);  // (P4902)
 }
 // the item is the plan's (finished before the previous launch passed its wait): it and the weights before the wait.
 // The up's grid holds the layer's widest expert: a CTA past its expert's columns returns at once.
@@ -2478,6 +2650,7 @@ struct MoeScratch {
   int* toff = nullptr;     // FITQ A8 prompt kind (k_tiles): the up's tile offsets [items + 1], tiles [items · kNi/128],
   int* tl = nullptr;       //   the k_fq8 launches' counters [2 nmax]
   int* ctr = nullptr;
+  int* cctr = nullptr;     // P4902: the dec kind's combine counters [kMoeDecMax][kLat / 256] (0 between calls)
 };
 
 // ---------------------------------------------------------------------------------------------------------- weights
@@ -2624,7 +2797,7 @@ void pfs_attr();  // (P2987: below)
 
 size_t moe_scratch_bytes(int max_rows) {
   const size_t P = size_t(max_rows) * kTK, X = size_t(x_rows(max_rows));
-  return P * 4 + size_t(kPlanPC) * kNE * 4 + (P + kNE) * sizeof(int4) + 16 + size_t(max_ranges(max_rows) + 1) * 4 +
+  return P * 4 + size_t(kMoeDecMax) * (kLat / 256) * 4 + size_t(kPlanPC) * kNE * 4 + (P + kNE) * sizeof(int4) + 16 + size_t(max_ranges(max_rows) + 1) * 4 +
          X * (kLat + kNi) * 2 + P * kLat * 4 + (dec_a8_any() ? X * kQ8Row : 0) + tile_bytes(max_rows);
 }
 MoeScratch* moe_scratch(int max_rows) {
@@ -2640,6 +2813,8 @@ MoeScratch* moe_scratch(int max_rows) {
   }
   const size_t P = size_t(max_rows) * kTK;
   CUDA_CHECK(cudaMalloc(&s->members, P * 4));
+  CUDA_CHECK(cudaMalloc(&s->cctr, size_t(kMoeDecMax) * (kLat / 256) * 4));
+  CUDA_CHECK(cudaMemset(s->cctr, 0, size_t(kMoeDecMax) * (kLat / 256) * 4));
   CUDA_CHECK(cudaMalloc(&s->hist, size_t(kPlanPC) * kNE * 4));
   CUDA_CHECK(cudaMalloc(&s->items, (P + kNE) * sizeof(int4)));
   s->nmax = max_ranges(max_rows);
@@ -2658,7 +2833,7 @@ MoeScratch* moe_scratch(int max_rows) {
 }
 void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
-  cudaFree(s->members), cudaFree(s->hist), cudaFree(s->items), cudaFree(s->info);
+  cudaFree(s->members), cudaFree(s->hist), cudaFree(s->items), cudaFree(s->info), cudaFree(s->cctr);
   cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->y);
   if (s->q8) cudaFree(s->q8);
   cudaFree(s->toff);
@@ -2679,6 +2854,31 @@ void moe_route(const float* logits, int ldl, const float* bias, int M, int* ids,
   else k_route<false><<<cdiv(M, 4), 128, 0, s>>>(logits, ldl, bias, M, ids, w);
   CUDA_CHECK(cudaGetLastError());
 }
+void moe_route_h(const float* lo, const float* hi, int ldh, const float* bias, int M, int* ids, float* w,
+                 cudaStream_t s) {
+  if (M <= 0) return;
+  if (ldh < kNE / 2 || ldh % 4) qlog::fail("moe", "route_h: ldh %d", ldh);
+  if (pdl_more(M)) p380::launch(k_route_h<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, lo, hi, ldh, bias, M, ids, w);
+  else k_route_h<false><<<cdiv(M, 4), 128, 0, s>>>(lo, hi, ldh, bias, M, ids, w);
+  CUDA_CHECK(cudaGetLastError());
+}
+void moe_route_plan(const float* lo, const float* hi, int ld, const float* bias, int M, int* ids, float* w,
+                    MoeScratch* sc, cudaStream_t s) {
+  if (M <= 0) return;
+  if (M > kMoeDecMax || M > sc->max_rows) qlog::fail("moe", "route_plan: %d rows (dec kind ≤ %d, scratch %d)", M, kMoeDecMax, sc->max_rows);
+  if (ld % 4 || ld < (hi ? kNE / 2 : kNE)) qlog::fail("moe", "route_plan: ld %d", ld);
+  const PlanOut<kRowsDec> o{sc->items, sc->info, sc->members};
+  // (the dec plan's launch form: P380 dec_pdl — as moe_experts' plan_count / plan_place)
+  if (patch::on(patch::dec_pdl)) {
+    if (hi) launch(k_route_plan<true, true>, dim3(1), dim3(kNE), 0, s, lo, hi, ld, bias, M, ids, w, o);
+    else launch(k_route_plan<true, false>, dim3(1), dim3(kNE), 0, s, lo, hi, ld, bias, M, ids, w, o);
+  } else if (hi) {
+    k_route_plan<false, true><<<1, kNE, 0, s>>>(lo, hi, ld, bias, M, ids, w, o);
+  } else {
+    k_route_plan<false, false><<<1, kNE, 0, s>>>(lo, hi, ld, bias, M, ids, w, o);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
 
 namespace {
 int g_stages = 31;  // moe_test_stages (tests only): the launches a call issues
@@ -2693,7 +2893,7 @@ void pfs_attr() {  // P2987's down: 48 KiB dynamic + the static rows is past the
 
 template <class OutT>
 void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w, int M,
-             bool dec, OutT* part, int ld, cudaStream_t s) {
+             bool dec, OutT* part, int ld, cudaStream_t s, bool planned = false) {
   if (M <= 0) return;
   if (!E || !E->w1 || !E->w2) qlog::fail("moe", "layer not loaded");
   if (M > sc->max_rows) qlog::fail("moe", "%d rows > scratch %d", M, sc->max_rows);
@@ -2710,7 +2910,8 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   const bool fq128 = E->f1 && !dec;  // a FITQ layer's prompt chunk: 128-member items (k_fpf / A8 k_fq8)
   const bool fq16 = fq128 && !a8;
   // the plan (plain launches: they start after everything before them on s, the next kernel after them)
-  if (!(sg & 1)) {
+  if (planned && !dec) qlog::fail("moe", "experts: a planned call is the dec kind");
+  if (!(sg & 1) || planned) {  // (P4900: moe_route_plan made it)
   } else if (dec && patch::on(patch::dec_pdl)) {  // P380 dec_pdl: the decode plan as programmatic dependents (the
     // same instructions after the entry; the launches before them no longer drain the stream first)
     launch(moe_common::plan_count<kNE, 1, true, true>, dim3(1), dim3(256), 0, s, ids, P, sc->hist);
@@ -2738,6 +2939,7 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   a.xh = sc->xh, a.xd = sc->xd, a.y = sc->y;
   a.pf = dec && patch::on(patch::moe_dec_l2pf) ? 1 : 0;
   const int items = max_items(M, dec);
+  bool comb_in_down = false;  // (P4902)
   // a FITQ layer's A16 prompt chunk: xh by token, rotated once before the member ranges (k_rot_t; the ranges' up reads
   // a member's token row) when the chunk's tokens fit xh's rows
   a.xtok = fq16 && M <= sc->xr;
@@ -2789,6 +2991,11 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
     }
   } else if (dec) {  // P ≤ 1280 ≤ xr: one range
     const int2 mr = make_int2(0, P);
+    // P4902 moe_comb_down: the combine in the down's CTAs (with the down and the combine both in this call)
+    if ((sg & 24) == 24 && patch::on(patch::moe_comb_down)) {
+      a.cw = w, a.cout = part, a.cld = ld, a.cf32 = std::is_same_v<OutT, float> ? 1 : 0, a.cctr = sc->cctr;
+      comb_in_down = true;
+    }
     if (sg & 2) launch(k_rot, dim3(P), dim3(128), 0, s, z, ldz, a, 0, P);
     const bool fq = E->f1 != nullptr;  // a FITQ layer: its own kernels (k_gemm_dec_fq)
     if (sg & 4) launch(fq ? k_gemm_dec_fq<true> : k_gemm_dec<true>, dim3(items, E->ncb), dim3(256), 0, s, a, mr);
@@ -2856,13 +3063,13 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
       }
     }
   }
-  if (sg & 16) launch(k_comb<OutT>, dim3(M), dim3(kLat / 4), 0, s, (const float*)sc->y, ids, w, part, ld);
+  if ((sg & 16) && !comb_in_down) launch(k_comb<OutT>, dim3(M), dim3(kLat / 4), 0, s, (const float*)sc->y, ids, w, part, ld);
 }
 }  // namespace
 
 void moe_experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w, int M,
-                 bool dec, bf16* part, int ld, cudaStream_t s) {
-  experts(E, sc, z, ldz, ids, w, M, dec, part, ld, s);
+                 bool dec, bf16* part, int ld, cudaStream_t s, bool planned) {
+  experts(E, sc, z, ldz, ids, w, M, dec, part, ld, s, planned);
 }
 void moe_experts_f32(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const int* ids, const float* w,
                      int M, bool dec, float* part, int ld, cudaStream_t s) {

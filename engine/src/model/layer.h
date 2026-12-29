@@ -64,6 +64,9 @@ struct Engine::Bufs {
   // program buffer ids
   int bS, bE, bA, bC, bFN, bU, bUL, bY, bDB, bCORE, bQKV, bQN, bIQ, bKW, bQ8, bWQ, bCAND, bCAND2, bIDX, bPART, bPART2, bO, bH1,
       bF, bSF, bRL, bRID, bRW, bRWP, bZ, bRP, bRN, bRT, bHN, bHEAD, bKV, bKEYS, bGDP, bHSP;
+  // names only (no memory of their own): the side experts' latent partial — P4937's in SF's tail (SFT), P4949's in U's
+  // tail / RP's slot (LAT); only those experts and the collectives that carry the partial name them
+  int bSFT, bLAT;
 };
 
 }  // namespace PLUS_NS

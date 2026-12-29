@@ -7,4 +7,10 @@
 PLUS_TUNE_CALL("gdp.db", lin, bf16, "80", 5632, bf16, "dec pf", none, 0)
 PLUS_TUNE_CALL("dsa.ikw / mtp.ikw", lin, bf16, "136", 5632, bf16, "dec pf", none, 0)
 PLUS_TUNE_CALL("moe.router / mtp.router", lin, bf16, "512", 5632, f32, "dec pf", none, 0)
+// P1440 fitq_a8d (the A8 decode GEMM's pieces and pre-pass, kFitqA8) — its linears in a decode / verify step, the weights
+// L2-resident as P350 leaves them (w); the latent up as its two halves' set (Σ 5632)
+PLUS_TUNE_CALL("gdp.wo", fitq, fq5, "5632", 1280, bf16, "dec", w, 0)
+PLUS_TUNE_CALL("moe.up", fitq, fq5, "5632", 1536, bf16, "dec", w, 0)
+PLUS_TUNE_CALL("sh.w1", fitq, fq5, "3584", 5632, bf16, "dec", w, 0)
+PLUS_TUNE_CALL("sh.w2", fitq, fq5, "5632", 3584, bf16, "dec", w, 0)
 // rows — tools/tune.py on NVIDIA GB10 (family, fmt, n, k, epi, M lo, M hi, pick)

@@ -45,6 +45,7 @@
 #include "core/spec.h"
 #include "core/step.h"
 #include "core/weights.h"
+#include "kernels/persist/persist.h"
 #include "kernels/dsa/dsa.h"
 #include "kernels/exl3/exl3_dense.h"
 #include "kernels/gdp/gdp.h"
@@ -141,7 +142,17 @@ class Engine {
   // [prefix] (tests/bind/disk_bind.h): a reset slot whose caches a disk load filled up to q — what ckpt_share sets
   // beyond the caches (the history, the drafter's held row and its rows' generation, the MTP's books)
   void disk_placed(int dst, long q);
-  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  void ckpt_drop(int id) { last_.erase(id), cache_->ckpt_drop(id); }
+  // server.checkpoint_resend (the binding's *opt* last_save / last_load): right after a LAST step that ended slot's
+  // prompt (its last row held for the drafter, no spec_begin yet), its state at the prompt's end L — every cache and
+  // state as the step left them — into buffer id, and the held row's final-norm hidden (the lm_head's input and the
+  // drafter's source, [5632] bf16) on the host beside it → false: buffer id empty (no held row, no pool chunks).
+  // last_load: buffer id restored into slot (ckpt_restore), the hidden put back as that LAST step left it — the
+  // drafter's held row at L − 1 and logit row 0 from it by the step's head op (the same qlinear on one row: the
+  // decode chain at any R, then the vocabulary all-gather) and its logit_bias / tok_lp tail — so spec_begin(slot, …,
+  // lrow 0) draws the first token and drafts as after the cold read's LAST step → L, or −1 (nothing changed)
+  bool last_save(int slot, int id);
+  long last_load(int slot, int id);
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
@@ -243,6 +254,10 @@ class Engine {
   // (the binding's: e.g. torch's cached blocks), then the heap's free pages back to the system (malloc_trim — rank 0:
   // the server's Python heap too)
   double mem_reclaim(const std::function<void()>& also = {});
+  // P3241's factor (server/lrbuild.py; M, collective): every rank checks dir's files (dir "" = none on this rank), then
+  // all attach or none — → "" attached on every rank, else why not (the same on every rank). tag: a number of the
+  // rank's factor (lr_b.bin's sha256, 24 bits) — ranks with different factors are logged (each still attaches its own)
+  std::string draft_lr(const std::string& dir, long tag);
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
   size_t kv_held(int slot) const { return cache_->held(slot); }
@@ -314,6 +329,9 @@ class Engine {
   bool mrows_open_ = false;
   bf16* hold_ = nullptr;         // per slot the held last row's hidden [slots][5632]
   std::vector<long> hold_pos_;   // its position (−1 none)
+  // server.checkpoint_resend (last_save): buffer id → (its position L, the held row's hidden bytes) on the host; gone
+  // when the buffer is saved over or dropped through this class (ckpt_save, ci_begin, ckpt_drop)
+  std::map<int, std::pair<long, std::vector<bf16>>> last_;
   // the step's device inputs (StepInputs blocks)
   int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_npend_ = nullptr;
   int* d_lss_ = nullptr;                // [kMaxLanes][2] lane seq_start {0, n} + [2][2] checkpoint_inside pieces
@@ -360,6 +378,15 @@ class Engine {
   // P4871 ar_wres (layer.cc ar.mix / ar.ffn): the layer whose boundary step the fused all-reduce just ran (wr.attn /
   // wr.ffn skip it; host, set and cleared while the plan is issued), −1 none
   int wf_mix_ = -1, wf_ffn_ = -1;
+  // P4932 moe_rx_async (layer.cc): this step is a decode-path one with the patch (not P4930's) — moe.route runs at its
+  // moved place before moe.experts (≤ 8 rows, P4862's halves); set before the plan runs
+  bool rx_late_ = false;
+  // P4937 moe_mix_side (layer.cc moe.xexperts): this decode / verify step runs the routed experts at their moved place
+  // (side stream 1 in decode plans; joined before ar.ffn); set before the plan runs
+  bool mx_ = false;
+  // P814 pers_sel / P815 pers_pom (layer.cc dsa.psel / dsa.pom: common kernels/persist): the layer whose DSA worker just
+  // ran — dsa.selx / dsa.merge, dsa.attn.x / dsa.omerge skip it (host, while the plan is issued)
+  persist::Chain ps_sel_, ps_om_;
   bool lat_mix_on() const;
   bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;

@@ -1,10 +1,12 @@
 // mtp_k.cu — the MTP drafter's glue kernels (contract: mtp_k.h).
 #include "kernels/mtp/mtp_k.h"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <cstdint>
 
 #include "core/log.h"
 
@@ -139,7 +141,8 @@ __global__ void __launch_bounds__(kTsT) k_topsel(const float* __restrict__ sc, i
   __shared__ unsigned hist[2048];
   __shared__ unsigned s_pre, s_need, s_scan[kTsT];
   const float ninf = __int_as_float(0xff800000);
-  for (int i = t; i < n; i += kTsT) o[i] = ninf;
+  if (lh)
+    for (int i = t; i < n; i += kTsT) o[i] = ninf;
   unsigned pre = 0, need = K;  // the prefix of T's key found so far, the ranks still to place below it
   const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
   for (int p = 0; p < 3; p++) {
@@ -197,12 +200,160 @@ __global__ void __launch_bounds__(kTsT) k_topsel(const float* __restrict__ sc, i
     }
   }
 }
+// P3243 mtp_lrsel: k_topsel's passes on a cluster of kClN CTAs a row — CTA rank c, thread t holds the kClE contiguous
+// keys from id (c · kClT + t) · per (registers); a pass's histogram is each CTA's, summed over the cluster (DSMEM) by
+// every CTA into the same totals, the bin found as k_topsel's walk from the top (warp 0: 32 bin ranges, a suffix scan,
+// then the one range's walk); the placement counts scanned in id order (thread, then CTA rank): the same list, the
+// same order
+constexpr int kClN = 8, kClT = 512, kClE = 32;
+__global__ void __launch_bounds__(kClT) k_topsel_cl(const float* __restrict__ sc, int n, int K, int* __restrict__ idx,
+                                                    float* __restrict__ lh) {
+  namespace cg = cooperative_groups;
+  cg::cluster_group cl = cg::this_cluster();
+  const int cr = int(cl.block_rank()), b = blockIdx.y, t = threadIdx.x, lane = t & 31, wp = t >> 5;
+  const float* x = sc + size_t(b) * n;
+  __shared__ unsigned hist[2][2048];
+  __shared__ unsigned tot[2048];
+  __shared__ unsigned long long wsum[kClT / 32];
+  __shared__ unsigned long long s_ge;  // this CTA's (count above T) << 32 | (count equal to T) — read by the cluster
+  __shared__ unsigned s_pre, s_need;
+  const int per = (n + kClN * kClT - 1) / (kClN * kClT);  // ≤ kClE (the host's check)
+  const int i0 = (cr * kClT + t) * per, cnt = max(0, min(per, n - i0));
+  unsigned key[kClE];
+  if (cnt == kClE && !(reinterpret_cast<uintptr_t>(x + i0) & 15)) {
+#pragma unroll
+    for (int j = 0; j < kClE; j += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(x + i0 + j);
+      key[j] = okey(v.x), key[j + 1] = okey(v.y), key[j + 2] = okey(v.z), key[j + 3] = okey(v.w);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kClE; j++) key[j] = j < cnt ? okey(x[i0 + j]) : 0u;
+  }
+  unsigned pre = 0, need = K;
+  const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
+#pragma unroll
+  for (int p = 0; p < 3; p++) {
+    const int sh = shifts[p], nb = 1 << widths[p];
+    unsigned* h = hist[p & 1];  // (pass 2 reuses pass 0's: every CTA has read it before pass 1's cluster barrier)
+    for (int i = t; i < nb; i += kClT) h[i] = 0;
+    __syncthreads();
+    const unsigned hm = p == 0 ? 0u : (0xffffffffu << shifts[p - 1]);
+#pragma unroll
+    for (int j = 0; j < kClE; j++)
+      if (j < cnt && (key[j] & hm) == pre) atomicAdd(&h[(key[j] >> sh) & (nb - 1)], 1u);
+    cl.sync();
+    for (int i = t; i < nb; i += kClT) {
+      unsigned c = 0;
+#pragma unroll
+      for (int q = 0; q < kClN; q++) c += cl.map_shared_rank(h, q)[i];
+      tot[i] = c;
+    }
+    __syncthreads();
+    if (wp == 0) {  // k_topsel's walk: from the top bin down, the bin holding the need-th largest (bin 0 at the end)
+      const int pl = nb / 32, lo = lane * pl;
+      unsigned sl = 0;
+      for (int i = 0; i < pl; i++) sl += tot[lo + i];
+      unsigned inc = sl;  // Σ of this lane's range and every range above it
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const unsigned v = __shfl_down_sync(0xffffffffu, inc, o);
+        if (lane + o < 32) inc += v;
+      }
+      const unsigned above = inc - sl;
+      if (above < need && need <= inc) {  // (exactly one lane: inc falls with the lane, lane 31's above is 0, lane 0's
+                                          // inc the prefix's count ≥ need)
+        unsigned c = above;
+        int bin = lo + pl - 1;
+        for (; bin > lo; bin--) {
+          if (c + tot[bin] >= need) break;
+          c += tot[bin];
+        }
+        s_pre = pre | (unsigned(bin) << sh), s_need = need - c;
+      }
+    }
+    __syncthreads();
+    pre = s_pre, need = s_need;
+  }
+  const unsigned T = pre;
+  unsigned gt = 0, eq = 0;
+#pragma unroll
+  for (int j = 0; j < kClE; j++)
+    if (j < cnt) gt += key[j] > T, eq += key[j] == T;
+  // exclusive scan of (gt, eq) in id order: lanes, warps, then the cluster's CTAs below this one
+  const unsigned long long v = (static_cast<unsigned long long>(gt) << 32) | eq;
+  unsigned long long inc = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned long long u = __shfl_up_sync(0xffffffffu, inc, o);
+    if (lane >= o) inc += u;
+  }
+  if (lane == 31) wsum[wp] = inc;
+  __syncthreads();
+  unsigned long long wpre = 0, ctot = 0;
+  for (int w = 0; w < kClT / 32; w++) {
+    if (w < wp) wpre += wsum[w];
+    ctot += wsum[w];
+  }
+  if (t == 0) s_ge = ctot;
+  cl.sync();
+  unsigned long long off = 0, all = 0;
+#pragma unroll
+  for (int q = 0; q < kClN; q++) {
+    const unsigned long long c = *cl.map_shared_rank(&s_ge, q);
+    if (q < cr) off += c;
+    all += c;
+  }
+  const unsigned long long ex = off + wpre + inc - v;
+  const unsigned gtot = unsigned(all >> 32);
+  unsigned pg = unsigned(ex >> 32), pe = unsigned(ex & 0xffffffffu);
+  int* o = idx + size_t(b) * K;
+#pragma unroll
+  for (int j = 0; j < kClE; j++) {
+    if (j >= cnt) continue;
+    if (key[j] > T) o[pg++] = i0 + j;
+    else if (key[j] == T) {
+      if (pe < need) o[gtot + pe] = i0 + j;
+      pe++;
+    }
+  }
+  if (lh) {
+    const float ninf = __int_as_float(0xff800000);
+    float* r = lh + size_t(b) * n;
+    if (cnt == kClE && !(reinterpret_cast<uintptr_t>(r + i0) & 15)) {
+#pragma unroll
+      for (int j = 0; j < kClE; j += 4) *reinterpret_cast<float4*>(r + i0 + j) = make_float4(ninf, ninf, ninf, ninf);
+    } else {
+      for (int j = 0; j < cnt; j++) r[i0 + j] = ninf;
+    }
+  }
+  cl.sync();  // (the peers' s_ge read before any CTA of the cluster leaves)
+}
+// P3244: a CTA kExC values of a row — −inf, then the parts' candidates inside its range
+constexpr int kExC = 8192;
+__global__ void __launch_bounds__(256) k_expand(const int* __restrict__ ci, const float* __restrict__ cv, int K,
+                                                int parts, int nh, float* __restrict__ lf, long ldf) {
+  const int b = blockIdx.y;
+  const long c0 = long(blockIdx.x) * kExC, c1 = min(long(parts) * nh, c0 + kExC);
+  float* o = lf + size_t(b) * ldf;
+  const float ninf = __int_as_float(0xff800000);
+  for (long i = c0 + threadIdx.x * 4; i < c1; i += 256 * 4)
+    *reinterpret_cast<float4*>(o + i) = make_float4(ninf, ninf, ninf, ninf);
+  __syncthreads();  // (the block's −inf stores before its candidates' stores)
+  const int* cr = ci + size_t(b) * parts * K;
+  const float* vr = cv + size_t(b) * parts * K;
+  for (int j = threadIdx.x; j < parts * K; j += 256) {
+    const long p = long(j / K) * nh + cr[j];
+    if (p >= c0 && p < c1) o[p] = vr[j];
+  }
+}
 // a warp a candidate: the row's 176 (k / 32) blocks, lane = (block within a step of 8, word t): codes word of k 32kb + 8t
 // … +7 in nibble order [6, 4, 2, 0, 7, 5, 3, 1] at tile block + (gg·4 + t)·8 + 4h, the e4m3 scale of group j at
 // + 16j + 2gg + h (kernels/linear nvfp4_upload)
 __global__ void __launch_bounds__(256) k_rerank(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc,
                                                 float gm, int k, const bf16* __restrict__ g, long ldg,
-                                                const int* __restrict__ idx, int K, float* __restrict__ lh, long ldh) {
+                                                const int* __restrict__ idx, int K, float* __restrict__ lh, long ldh,
+                                                float* __restrict__ cv) {
   const int b = blockIdx.y, j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (j >= K) return;
   const int r = idx[size_t(b) * K + j];
@@ -227,7 +378,11 @@ __global__ void __launch_bounds__(256) k_rerank(const uint8_t* __restrict__ w, c
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-  if (lane == 0) lh[size_t(b) * ldh + r] = acc * gm;
+  if (lane == 0) {
+    const float y = acc * gm;
+    if (cv) cv[size_t(b) * K + j] = y;  // (P3244: the shortlist's own order)
+    else lh[size_t(b) * ldh + r] = y;
+  }
 }
 __global__ void k_gdump(const bf16* __restrict__ g, int B, int n, bf16* __restrict__ ring, unsigned* cnt, int cap) {
   __shared__ unsigned base;
@@ -270,19 +425,50 @@ void mtp_out_norm(const bf16* routed, long ldr, const bf16* shared, long lds, co
   CUDA_CHECK(cudaGetLastError());
 }
 
-void lr_topsel(const float* sc, int B, int n, int K, int* idx, float* lh, cudaStream_t s) {
+void lr_topsel(const float* sc, int B, int n, int K, int* idx, float* lh, cudaStream_t s, bool cluster) {
   if (B <= 0) return;
   if (n <= 0 || n > (1 << 20) || K < 1 || K > 1024 || K > n) qlog::fail("mtp", "lr_topsel: n %d, K %d", n, K);
+  if (cluster && n <= kClN * kClT * kClE) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(kClN, B);
+    cfg.blockDim = dim3(kClT);
+    cfg.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = kClN, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+    cfg.attrs = at, cfg.numAttrs = 1;
+    static const bool fits = [&] {  // (the device holds such a cluster: else the one-CTA kernel, logged once)
+      int nc = 0;
+      cudaLaunchConfig_t c1 = cfg;
+      c1.gridDim = dim3(kClN, 1);
+      const bool ok = cudaOccupancyMaxActiveClusters(&nc, k_topsel_cl, &c1) == cudaSuccess && nc >= 1;
+      cudaGetLastError();
+      if (!ok) qlog::warn("mtp", "P3243 mtp_lrsel: no %d-CTA cluster on this device — the one-CTA lr_topsel", kClN);
+      return ok;
+    }();
+    if (fits) {
+      CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_topsel_cl, sc, n, K, idx, lh));
+      return;
+    }
+  }
   k_topsel<<<B, kTsT, 0, s>>>(sc, n, K, idx, lh);
   CUDA_CHECK(cudaGetLastError());
 }
 
+void lr_expand(const int* ci, const float* cv, int K, int parts, int B, int nh, float* lf, long ldf, cudaStream_t s) {
+  if (B <= 0) return;
+  if (nh % 4 || ldf % 4 || K < 1 || parts < 1) qlog::fail("mtp", "lr_expand: nh %d, ldf %ld, K %d", nh, ldf, K);
+  const long n = long(parts) * nh;
+  k_expand<<<dim3(unsigned((n + kExC - 1) / kExC), B), 256, 0, s>>>(ci, cv, K, parts, nh, lf, ldf);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g, long ldg, const int* idx, int K, int B,
-               float* lh, long ldh, cudaStream_t s) {
+               float* lh, long ldh, cudaStream_t s, float* cv) {
   if (B <= 0) return;
   if (k % 256) qlog::fail("mtp", "lr_rerank: k %d", k);
   k_rerank<<<dim3((K + 7) / 8, B), 256, 0, s>>>(static_cast<const uint8_t*>(w), sc, gs * (1.f / 256.f), k, g, ldg, idx,
-                                                K, lh, ldh);
+                                                K, lh, ldh, cv);
   CUDA_CHECK(cudaGetLastError());
 }
 
