@@ -2952,7 +2952,17 @@ def scene_dsv():
 
 
 def scene_rowcap():
-    """A full chunk can have a short tail even when the engine allocates room for both."""
+    """Reject oversized chunks and split a final tail when it would exceed the model's row limit."""
+    for chunk, big in ((8193, 0), (8192, 8256)):
+        try:
+            R = Run(slots=1, ctx=32768, chunk=chunk, big=big, max_prefill_rows=8192)
+        except ValueError as err:
+            want = f"prefill chunk {max(chunk, big)} exceeds the model limit of 8192 rows"
+            check(str(err) == want, f"chunk {chunk}, CHUNK_BIG {big}: unexpected error {err}")
+        else:
+            R.stop()
+            raise AssertionError(f"chunk {chunk}, CHUNK_BIG {big}: accepted a prefill above 8192 rows")
+
     for chunk, n, want in ((8192, 8192, [8192]), (8192, 8246, [8192, 54]),
                            (8192, 8256, [8192, 64]), (8192, 16438, [8192, 8192, 54]),
                            (8128, 8192, [8192]), (8128, 8194, [8128, 66])):
