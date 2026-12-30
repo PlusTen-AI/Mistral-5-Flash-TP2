@@ -21,6 +21,8 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
   media     (MODEL: only when the model takes images / video, server/model.py MEDIA) test media made here, sent as data: URLs: a 448×224
             PNG with a code to read · a second image with another code, the same question → its own code, the first
             image's rows not reused · a 6 s clip (224×224, 2 fps) showing three digits in turn → the digits in order
+  oddlast   (only when named, isolated TP2 server with P261) cold prefill with a one-row final lane and controls.
+            An affected build can exit on this check.
   exact     (only when named in --only) four prompts with seeds: sampled alone and alone again (a restored prefix) →
             the same text; greedy alone, all four at once, alone again → the same text (deterministic, batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
@@ -947,6 +949,19 @@ def tokens_per_line():
     return u["prompt_tokens"] / 400
 
 
+def oddlast():
+    """TP2, four prefill lanes requested, P261 on. Use token IDs to control the step length exactly."""
+    for n in (1024, 1025, 1026, 1153, 1537):
+        # 1025 splits into 256 + 256 + 256 + 256 + 1. Do not let a previous request shorten the step.
+        r = post("/completions", dict(model=MODEL, prompt=list(range(5000, 5000 + n)), max_tokens=1,
+                                      temperature=0, cache_salt=f"oddlast-{n}-{time.time_ns()}"))
+        u = r["usage"]
+        cached = u["prompt_tokens_details"]["cached_tokens"]
+        ok = u["prompt_tokens"] == n and cached == 0 and u["completion_tokens"] == 1
+        say(ok, "oddlast", f"{n} requested · {u['prompt_tokens']} tokens · {cached} reused · "
+            f"{u['completion_tokens']} generated")
+
+
 # ---- reuse --------------------------------------------------------------------------------------------------------
 def reuse():
     tpl = tokens_per_line()
@@ -1005,7 +1020,7 @@ def needle():
 
 for name, fn in (("key", key), ("smoke", smoke), ("api", api), ("tools", tools), ("thinking", thinking),
                  ("responses", responses), ("media", media), ("exact", exact), ("reuse", reuse), ("usecase", usecase),
-                 ("needle", needle)):
+                 ("oddlast", oddlast), ("needle", needle)):
     if name in only:
         try:
             fn()

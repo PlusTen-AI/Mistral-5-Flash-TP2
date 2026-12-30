@@ -643,6 +643,13 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     // (an exchange writes only this rank's SP rows of the lane; its entry below keeps the gather's — the lane: the
     // same joins, its readers are SP calls on those rows)
     it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i] ? 1 : xch[i] && k >= 0 ? 2 : 0});
+    // Only rank 0 has a real row in a one-row TP2 lane. On rank 1
+    // a consumer of the local half may miss the producer's row range.
+    // Join its transfer here on both ranks, without a later second join.
+    if (world == 2 && sp && k >= 0 && Ln.rows(k) == 1) {
+      it.push_back(It{It::kJoin, i, 0, 0, -1, 0, slot});
+      return;
+    }
     auto add = [&](int b, std::vector<Range> rd, std::vector<Range> wr) {
       out.push_back(TEnt{slot, bkey(b, insts_[i].layer), std::move(rd), std::move(wr)});
     };
@@ -673,6 +680,13 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         }
       }
       it.push_back(It{It::kGather, i, lane(k).first, Ln.rows(k), k, 0, slot, si});
+      // With a one-row TP2 lane rank 0 owns the only real row. There is
+      // no peer row to trigger a read dependency before the ticket wraps.
+      // Keep the gather on both ranks and join it here, exactly once.
+      if (world == 2 && Ln.rows(k) == 1) {
+        it.push_back(It{It::kJoin, i, 0, 0, -1, 0, slot});
+        continue;
+      }
       for (int b : set) out.push_back(TEnt{slot, bkey(b, insts_[i].layer), {own(k)}, others(k)});
     }
   };
