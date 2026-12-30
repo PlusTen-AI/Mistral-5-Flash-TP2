@@ -43,6 +43,14 @@ PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a seque
 # read run the same chunks.
 CKPT_ALIGN = 64
 
+# MODEL: a prompt's last piece may read up to this many rows past server.chunk (with server.checkpoint_inside and the
+# binding's last_ckpts — the scheduler reads a lone prompt's last piece as one LAST step saving its planned points and
+# P146's prompt-end point inside it: the GDP state at a point can only be copied while a step passes it): a prompt of
+# k · 8,192 + 1 … 64 rows ends in one step of chunk + its rest, not a chunk and a step of the 1 … 64 rows (a short
+# step reads ~45 % of the routed experts: 137 ms at 31 rows, C–D 12-30 call_trace). The step buffers take chunk + 64
+# rows (engine_gib: +0.03 GiB a rank, CHUNK_GIB's rate)
+CHUNK_LAST = CKPT_ALIGN
+
 # MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): a
 # one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
 # several sequences by the position split (pages of 256 positions a rank: kernels/dsa kDsaPage, two partials folded) —
@@ -253,15 +261,41 @@ DRAFTER_RELEASE = ("Plus-Ten/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw-draf
                     "drafter.json": (4814, "1bcbc7d6f4fae0153f793af8eacf7e5eaa84fc6023d7dadcfa0c13f9abb0a457")})
 # (repo, revision, file → (bytes, sha256) as its SHA256SUMS)
 # P3241's draft factor for that sidecar (server/lrbuild.py: tools/draft_lowrank.py --rank 256 over the calibration
-# replies' draft states, C–D 12-29), published beside it in lr256/: ./start.sh download puts it into paths.weights/lr256/
-# (download_extra); a first start without it in its cache takes it from there, else fetches it from the repo, else makes
-# it. (repo, revision, folder, file → (bytes, sha256), the drafter.json sha256 it was made for)
-LR_RELEASE = (DRAFTER_RELEASE[0], "6468899c59a7f63ecc72f808d2456c279617ab67", "lr256",
+# replies' draft states, C–D 12-29), published in the draft factors' repo (Plus-Ten/draft-head-factors, a folder a
+# model; the same four files as the drafter repo's lr256/ @ 6468899c): ./start.sh download puts it into
+# paths.weights/lr256/ (LR_DEST; download_extra); a first start without it in its cache takes it from there, else
+# fetches it from the repo, else makes it. (repo, revision, the repo's folder, file → (bytes, sha256), the drafter.json
+# sha256 it was made for)
+LR_RELEASE = ("Plus-Ten/draft-head-factors", "4750e4a7dbcf282153c5160cd546ce45b082bd8e", "mistral-5-flash/lr256",
               {"lr.json": (300, "8b8e301d7db03612bb3c54493e23865d3bca6beed78de83aa2142eb32573ecb2"),
                "lr_a.r0.bin": (67108864, "32a6fa4af2c98c3e2e28721ccff55df62c3a5194cd33f0d73ab3d9b81ab4547c"),
                "lr_a.r1.bin": (67108864, "993f6b49b8e0f19d780670005e44a0e53d9b6892bfdd890ae2aa3fa2915698a5"),
                "lr_b.bin": (2883584, "88f266f57434e414aefa60cd1ebf384304d5aa2d1a75ffd1447c87b544152167")},
               DRAFTER_RELEASE[2]["model-drafter-nvfp4.safetensors"][1])
+LR_DEST = "lr256"  # (the factor's folder in paths.weights)
+
+
+# MODEL (server/lrbuild.py, common): P3241's factor — the patch, its input width, its files, the cache key's inputs (the
+# drafter sidecar's sha256 of model-drafter-nvfp4.safetensors — the MTP layer's linears and output_draft) and whether
+# LR_RELEASE was made for this pack (the same text and test as before the module was common: the caches made then stay)
+LR_PATCH, LR_TAG, LR_HIDDEN = "mtp_lrhead", "P3241", 5632
+LR_FILES = ("lr_a.r0.bin", "lr_a.r1.bin", "lr_b.bin")
+
+
+def _drafter_json(model_dir):
+    import json
+    import os
+    with open(os.path.join(model_dir, "drafter.json")) as f:
+        return json.load(f)
+
+
+def lr_key(model_dir, rank, world, fmt):
+    dj = _drafter_json(model_dir)
+    return f"m5f-lr format {fmt} · drafter {dj['sha256']} {dj.get('bytes')} · rank {rank} world {world}"
+
+
+def lr_release_ok(model_dir, ident):
+    return _drafter_json(model_dir)["sha256"] == ident
 
 
 def download_extra(S):
@@ -271,7 +305,7 @@ def download_extra(S):
     repo, rev, files = DRAFTER_RELEASE
     lr_repo, lr_rev, sub, lr_files, _ = LR_RELEASE
     return [(repo, rev, f, f, sha) for f, (_, sha) in files.items()] + \
-        [(lr_repo, lr_rev, f"{sub}/{f}", f"{sub}/{f}", sha) for f, (_, sha) in lr_files.items()]
+        [(lr_repo, lr_rev, f"{sub}/{f}", f"{LR_DEST}/{f}", sha) for f, (_, sha) in lr_files.items()]
 
 # ./start.sh --ablit (server/control.py): the ablit variant — paths.weights = <serving folder>-ablit: every file of the
 # serving folder (the pack + the drafter sidecar) as a hard link + the ablit sidecar (model-ablit-r1.safetensors +

@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.20 — 2026-12-30
+- prompts: decode-only ops no longer pull a gather into prompt steps (common POp::prompt_none): 8K 2,950 → 2,840 ms, 128K 45.9 → 44.7 s; a cold prompt's last piece runs as one step with its checkpoints inside (−~125 ms a cold prompt), bitwise.
+- first token: a request's first draft round verifies at most one draft (P3264); bursts read in one step; a restored request's first round runs first (server.first_round_first): x1 resent 76 → 52 ms, x2 276 → 234, x4 mean 182 → 162.
+- drafter: the factor's scores in NVFP4 (P3262), multi-stream chain steps draw only for live rows (P3372: c4 −0.5 ms a round); the draft factor now comes from Plus-Ten/draft-head-factors (same files).
+- TP2: the ranks agree on each round's verify rows and drafts (common P816 spec_agree, on): a round where the two ranks' draft lengths differed could stop both ranks; replies unchanged when they agree.
+- common: the server clears a request's per-slot settings (logit_bias, log-probs, masks) before the client sees its end.
+
 ## 1.0.19 — 2026-12-30
 - common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -51,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.19** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -92,7 +92,8 @@ answers, against the original checkpoint run with Mistral's serving math (16-bit
   the MTP layer's linears and a copy of the head at 4 bits (NVFP4) — `model-drafter-nvfp4.safetensors` and
   `drafter.json`, made by `tools/drafter_nvfp4.py` from the pack and the original checkpoint's head. Without it the MTP
   layer drafts as the pack stores it, with the target's head. The numbers above are with it.
-  The same repo holds `lr256/` (131 MB), a rank-256 factor of the draft head: the drafter scores the vocabulary through
+  [`Plus-Ten/draft-head-factors`](https://huggingface.co/Plus-Ten/draft-head-factors) `mistral-5-flash/lr256/` (131 MB) is a
+  rank-256 factor of the draft head: the drafter scores the vocabulary through
   it, keeps 1,024 candidates and takes their exact logits from the head (P3241: faster drafting, the reply unchanged).
   The first start fetches it (about 15 s, progress shown) and later starts reuse it. Without network the first start
   builds it from the shipped calibration prompts instead (about 9 minutes, progress shown).
@@ -133,6 +134,9 @@ Generation = decode, draft and verify rows; prompts = prefill chunks (`server.fi
 activations there too).
 
 ## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
 <!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the tables at the top. -->
 The tables at the top: `server/bench_lite.py --std` on one pair, served defaults — answers of 2,048 tokens after an

@@ -54,6 +54,11 @@ void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g,
 // ldf % 4 == 0.
 void lr_expand(const int* ci, const float* cv, int K, int parts, int B, int nh, float* lf, long ldf, cudaStream_t s);
 
+// P3372 mtp_lanes (model/mtp.cc layer: a chain step of a P3006 call): rows b < B with live[b] == 0 (device [B]) take the
+// routed ids of the first live row (ids [B][k] in place; no live row: unchanged) — the step's routed experts then read only
+// the live rows' experts (a dead row's pairs join those experts' items; every id stays a valid expert). One CTA.
+void mtp_lane_ids(int* ids, int k, int B, const int* live, cudaStream_t s);
+
 // (test-only, M5F_PROF_GDUMP) rows g [B][n] bf16 appended to ring [cap][n] at *cnt (atomic; rows past cap dropped)
 void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* cnt, int cap, cudaStream_t s);
 

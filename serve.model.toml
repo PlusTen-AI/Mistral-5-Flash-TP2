@@ -49,18 +49,26 @@ checkpoint_inside = true
 # server/model.py PACK_MAX_POS — below the DSA position split's first page a prompt row has the same bits whatever rows
 # and sequences share its step; checked packed vs alone, engine/tests/pack_check.py at world 2: last-row logits, first
 # token, greedy drafts, a decode step's logits, bitwise for 43 / 50-row prompts — longer ones differ and are read alone);
-# no gather wait (prefill_gather_ms / prefill_gather_idle_ms stay 0): a lone request never waits; only prompts already
-# waiting at a step boundary share it — a burst whose second request reaches the server after the first's read began
-# is read in the next step (12-29 A–B sparkDash x2: 328 / 662 ms; with idle 40 both 352, but a lone cold prompt 275 →
-# 324 ms). A short prompt's step costs about the experts its rows route to (512 experts, top 10: 43 rows touch ~57 % of
-# them, 200 rows ~98 %; 2 × 50 rows 212–232 ms in one step against 240–248 one alone). Same output (only the calls change)
+# A short prompt's step costs about the experts its rows route to (512 experts, top 10: 43 rows touch ~57 % of them,
+# 200 rows ~98 %; 2 × 50 rows 212–232 ms in one step against 240–248 one alone). Same output (only the calls change)
 prefill_pack = true
+# A burst's prompts in one read: sparkDash x2's two requests reach the HTTP front in the same ms, but the first is
+# placed and its read started before the second's handler runs (12-30 C–D m5f-sd timing.log `at`: 1798580036.830 both;
+# x2 303 / 656 ms) — prefill_gather_idle_ms holds an idle server's first read that long for them (a lone cold request
+# waits it too), prefill_gather_ms then holds it while a request the front is making could still join (a lone request
+# does not wait for that). 12-29: idle 40 cost a lone prompt 49 ms (275 → 324) — 3 here
+prefill_gather_idle_ms = 3
+prefill_gather_ms = 30
 # the same prompt sent again restores the state its LAST step left and draws its first token from that step's row
 # (serve.toml server.checkpoint_resend; the binding's last_save / last_load: the head on the kept row, the drafter's
 # held row put back — checked against the cold read, pack_check.py: logit row, first token, drafts and the next decode
 # step bitwise) — no step for its last rows, which a prompt-end checkpoint at the 64-row grid leaves (all of a prompt
 # under 65 tokens)
 checkpoint_resend = true
+# a reply whose first token a step of its own gave (a resent prompt's restore) runs its first round before the next
+# prompt call (serve.toml server.first_round_first): 12-29 sparkDash x4 — a resent request waited 293 ms behind the
+# others' packed cold read (results/runs/2026-12-29-m5f-ttft/logs/r1-serve-after.timing #7); the same output
+first_round_first = true
 # the pool costs 4,290 B a token on each node (DSA KV 528 B + index key 132 B × 12 layers + the MTP layer's, half the
 # positions a rank), so 9 GiB ≈ 2.25M tokens (the floor: ≥ 2M); 16 slots' GDP states and 16-row records take
 # 73.6 MiB each a rank (1.15 GiB). The vision tower split by columns over the ranks (12-24 m5fvis, model/vision.h: rank 0

@@ -309,14 +309,22 @@ void Engine::build_program() {
         if (verify_) {
           GdpRec* const* rc = d_grec_ + size_t(B.gi) * S;
           gdp_verify(B.g.core, in, core, st, rc, rc, d_npend_, q.ss, q.B, c.n, c.s);
-        } else if (ci_at(c)) {  // server.checkpoint_inside: the rows before the saved one, the state into the buffer,
-          const int a = ci_row_ - c.r0;  // the rest (one sequence: its state is st[0])
-          const int* ps = d_lss_ + 2 * kMaxLanes;
-          if (a) gdp_forward(GdpKind::prefill, B.g.core, in, core, st, ps, 1, a, c.s, nullptr, d_pos_ + c.r0);
-          ci_copy(B.gi, c.s);
-          gdp_forward(GdpKind::prefill, B.g.core,
-                      gdp_in(b.Y + size_t(ci_row_) * kGdpYN, kGdpYN, b.DB + size_t(ci_row_) * kGdpDB, kGdpDB),
-                      b.CORE + size_t(ci_row_) * kGdpCore, st, ps + 2, 1, c.n - a, c.s, nullptr, d_pos_ + ci_row_);
+        } else if (ci_at(c)) {  // server.checkpoint_inside: the rows before each saved one, the state into its
+          const int* ps = d_lss_ + 2 * kMaxLanes;  // buffer, then the rest (one sequence: its state is st[0])
+          auto piece = [&](int r, int n, const int* pss) {
+            gdp_forward(GdpKind::prefill, B.g.core,
+                        gdp_in(b.Y + size_t(r) * kGdpYN, kGdpYN, b.DB + size_t(r) * kGdpDB, kGdpDB),
+                        b.CORE + size_t(r) * kGdpCore, st, pss, 1, n, c.s, nullptr, d_pos_ + r);
+          };
+          int r = c.r0, last = -1;
+          for (int i = 0; i < int(ci_pts_.size()); i++) {
+            const int row = ci_pts_[i].row;
+            if (row < c.r0 || row >= c.r0 + c.n) continue;
+            if (row > r) piece(r, row - r, ps + 4 * i);
+            ci_copy(B.gi, i, c.s);
+            r = row, last = i;
+          }
+          piece(r, c.r0 + c.n - r, ps + 4 * last + 2);
         } else {
           const bool t = tapping(c);
           gdp_forward(prefill_ ? GdpKind::prefill : GdpKind::dec, B.g.core, in, core, st, q.ss, q.B, c.n, c.s,
@@ -1058,6 +1066,7 @@ void Engine::build_program() {
         if (ecount_) moe_count_used(BW(c.layer).m.ex, msc_, ecnt_ + 2 * c.layer, c.s);  // (tests: expert_count)
       };
       o.side = true, o.stream = 1, o.side_rows = kDecMaxRows, o.gate = patch::moe_mix_side;
+      o.prompt_none = true;  // (nothing in prompt steps — mx_: decode / verify; see moe.experts below)
       v.push_back(o);
     }
   };
@@ -1073,6 +1082,11 @@ void Engine::build_program() {
   auto lat_experts = [&](std::vector<POp>& v) {
     POp o = op("moe.experts", {b.bRWP}, {b.bLAT}, Rows::kHeads);
     o.side = true, o.stream = 1, o.side_rows = kDecMaxRows, o.gate = patch::moe_lat_side;
+    // (core/program POp::prompt_none: nothing in prompt steps — lat_mix_ is decode / verify only — so a lanes plan
+    // leaves its RWP read out: otherwise that read made the routing's SP gather of RWP run right after moe.route,
+    // before the mixer, joined at once (the base experts' place before P4949) — C–D 12-30 m5f-sd served call_trace:
+    // an 8K prompt chunk 2,668 ms (813d1582) → 2,788 (1.0.19), 4K 1,550 → 1,603)
+    o.prompt_none = true;
     o.run = [=](const PCtx& c) {
       if (!lat_mix_) return;
       Bufs& b = *b_;

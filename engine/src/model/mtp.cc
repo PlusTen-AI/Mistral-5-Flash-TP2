@@ -120,7 +120,7 @@ struct Mtp::Impl {
   // P3241 mtp_lrhead: the head's rank-R factor (tools/draft_lowrank.py; M5F_DRAFT_LR=<dir>): lrb [R][5632], lra this
   // rank's [VH][R] (bf16 Lins); per step u = bf16(lrb · g), scores = lra · u, the top kLrK of this rank's part, their
   // logits from hdn's rows (lr_rerank), every other logit −inf
-  Lin lra, lrb;
+  Lin lra, lrb, lra4;  // (lra4: P3262 mtp_lr4's NVFP4 copy of lra)
   float* SCR = nullptr;
   int* LRI = nullptr;
   bf16* UB = nullptr;
@@ -164,6 +164,9 @@ struct Mtp::Impl {
   int *IDX, *CNT, *IDS, *TOK;
   int* htok = nullptr;    // pinned [ND][S]
   float* hprb = nullptr;  // pinned [ND][S]
+  int* LV = nullptr;      // P3372: a chain step's live rows [S] (device; uploaded from hlv before the step)
+  int* hlv = nullptr;     // pinned [S]
+  bool lanes = false;     // P3372: this piece's routed ids aliased for its dead rows (layer, k ≥ 1)
   int k_end = 0;          // forward(): chain steps 1 … k_end − 1
   bool gconf = false;     // this call's greedy rows get their argmax's probability in PRB
   void* ws = nullptr;     // the drafter's EXL3 workspace (upload: its largest call)
@@ -253,7 +256,8 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
   P.LX = f32(2 * S * kDsaHeads), P.LG = f32(S * kMoeExperts), P.WT = f32(S * kMoeTopK), P.LH = f32(S * P.VH);
   P.LF = f32(ND * S * P.V), P.PRB = f32(ND * S);
   P.CAND = dmalloc<DsaCand>(S * kDsaTop), P.C2 = dmalloc<DsaCand>(2 * S * kDsaTop), b += 3 * S * kDsaTop * sizeof(DsaCand);
-  P.IDX = i32(S * kDsaLd), P.CNT = i32(S), P.IDS = i32(S * kMoeTopK), P.TOK = i32(ND * S);
+  P.IDX = i32(S * kDsaLd), P.CNT = i32(S), P.IDS = i32(S * kMoeTopK), P.TOK = i32(ND * S), P.LV = i32(S);
+  CUDA_CHECK(cudaHostAlloc(&P.hlv, S * sizeof(int), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&P.htok, ND * S * sizeof(int), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&P.hprb, ND * S * sizeof(float), cudaHostAllocDefault));
   P.msc = moe_scratch(int(S));
@@ -274,15 +278,16 @@ Mtp::~Mtp() {
                   (void*)P.SH1, (void*)P.LN, (void*)P.RT, (void*)P.UC, (void*)P.ATT, (void*)P.RR, (void*)P.G,
                   (void*)P.pend, (void*)P.Q8, (void*)P.WQ, (void*)P.PART, (void*)P.LSE, (void*)P.PX, (void*)P.LX,
                   (void*)P.LG, (void*)P.WT, (void*)P.LH, (void*)P.LF, (void*)P.PRB, (void*)P.CAND, (void*)P.C2,
-                  (void*)P.IDX, (void*)P.CNT, (void*)P.IDS, (void*)P.TOK, (void*)P.norm_e, (void*)P.norm_h,
+                  (void*)P.IDX, (void*)P.CNT, (void*)P.IDS, (void*)P.TOK, (void*)P.LV, (void*)P.norm_e, (void*)P.norm_h,
                   (void*)P.norm, (void*)P.attn_norm, (void*)P.ffn_norm, (void*)P.iqn_w, (void*)P.iqn_b, (void*)P.ikn_w,
                   (void*)P.ikn_b, (void*)P.lnorm, (void*)P.rbias, P.ws, (void*)P.SCR, (void*)P.LRI, (void*)P.UB,
                   (void*)P.QH, (void*)P.OH, (void*)P.LRV, (void*)P.CGV, (void*)P.CGI})
     if (x) cudaFree(x);
   if (P.htok) cudaFreeHost(P.htok);
   if (P.hprb) cudaFreeHost(P.hprb);
+  if (P.hlv) cudaFreeHost(P.hlv);
   for (void* x : P.xdev) cudaFree(x);
-  for (Lin* L : {&P.ikw, &P.router, &P.blin, &P.bwq, &P.bkv, &P.bwo, &P.biq, &P.bsh1, &P.bsh2, &P.bdown, &P.bupl, &P.hdn, &P.lra, &P.lrb})
+  for (Lin* L : {&P.ikw, &P.router, &P.blin, &P.bwq, &P.bkv, &P.bwo, &P.biq, &P.bsh1, &P.bsh2, &P.bdown, &P.bupl, &P.hdn, &P.lra, &P.lrb, &P.lra4})
     lin_free(*L);  // (an empty Lin: nothing)
   if (P.ex) moe_free(P.ex);
   if (P.exm) moe_mx_free(P.exm);
@@ -478,15 +483,21 @@ std::string Mtp::lr_load(const std::string& dir, bool commit) {
   auto av = rd(fa, size_t(P.VH) * R * 2);
   if (!bad.empty()) return bad;
   P.lrb = lin_make(WMat::BF16, R, kH, bv.data(), nullptr);
+  // P3262 mtp_lr4: the scores' factor as an NVFP4 W4A16 copy quantized here (kernels/linear lin_make_nvfp4, the
+  // draft-only 4-bit form: 16.6 of 64 MiB a rank read a draft step) — the shortlist may differ, the drafts' logits stay
+  // output_draft's rows (lr_rerank); the target verifies every draft
+  // (both copies kept: the patch picks one a step — a measuring arm; 18 MiB a rank more)
   P.lra = lin_make(WMat::BF16, P.VH, R, av.data(), nullptr);
+  P.lra4 = lin_make_nvfp4(P.VH, R, reinterpret_cast<const bf16*>(av.data()), 0);
   P.SCR = dmalloc<float>(size_t(P.S) * P.VH), P.LRI = dmalloc<int>(size_t(P.S) * Impl::kLrK);
   P.UB = dmalloc<bf16>(size_t(P.S) * R);
   P.LRV = dmalloc<float>(size_t(P.S) * Impl::kLrK);  // (P3257 / P3258: the shortlist's values, the row gather's pieces)
   P.CGV = dmalloc<float>(size_t(P.S) * 2 * Impl::kLrK), P.CGI = dmalloc<int>(size_t(P.S) * 2 * Impl::kLrK);
   CUDA_CHECK(cudaDeviceSynchronize());
-  P.wbytes += size_t(R) * (kH + P.VH) * 2 + size_t(P.S) * (P.VH * 4 + Impl::kLrK * 4 * 6 + R * 2);
-  qlog::info("mtp", "P3241 draft head shortlist: rank-%d factor (%s), top %d a rank, logits from output_draft's rows",
-             R, dir.c_str(), Impl::kLrK);
+  P.wbytes += size_t(R) * kH * 2 + size_t(P.VH) * R * 2 + size_t(P.VH) * R * 9 / 16 +
+              size_t(P.S) * (P.VH * 4 + Impl::kLrK * 4 * 6 + R * 2);
+  qlog::info("mtp", "P3241 draft head shortlist: rank-%d factor (%s%s), top %d a rank, logits from output_draft's rows",
+             R, dir.c_str(), patch::on(patch::mtp_lr4) ? ", scores NVFP4: P3262" : "", Impl::kLrK);
   return "";
 }
 
@@ -613,7 +624,7 @@ void Mtp::Impl::head_step(int k, int B) {
   const bool comp = lr && patch::on(patch::mtp_lrcomp) && !(chk && sync_mode());  // P3244
   if (lr) {  // P3241: the shortlist's logits
     lin_forward(lrb, g, UB, B, s);
-    lin_forward_f32(lra, UB, SCR, B, s);
+    lin_forward_f32(lra4.w && patch::on(patch::mtp_lr4) ? lra4 : lra, UB, SCR, B, s);  // (P3262: the 4-bit copy)
     lr_topsel(SCR, B, VH, kLrK, LRI, comp ? nullptr : LH, s, patch::on(patch::mtp_lrsel));  // (P3243: on a cluster)
     lr_rerank(hdn.w, hdn.s, hdn.gs, kH, g, kH, LRI, kLrK, B, LH, VH, s, comp ? LRV : nullptr);
     if (chk && sync_mode()) {
@@ -714,6 +725,7 @@ void Mtp::Impl::layer(int k, int B, bool sel, int bucket) {
   // no shortcut (Flash): the router and the latent down read nf, as the shared expert does
   lin_forward_f32(router, NF, LG, B, s);
   moe_route(LG, kMoeExperts, rbias, B, IDS, WT, s);
+  if (k > 0 && lanes) mtp_lane_ids(IDS, kMoeTopK, B, LV, s);  // P3372: the dead rows read the live rows' experts
   lx(down, bdown, kExl3Dec, NF, B, kH, Z);
   bf16* shp = MB + size_t(B) * kMoeLatent;  // the shared partials [B][5632] behind the latent partials [B][1536]
   if (keep) moe_mx_experts(exm, mxsc, Z, kMoeLatent, IDS, WT, B, MB, kMoeLatent, s);
@@ -850,6 +862,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   std::vector<int> on_ix;    // … their index in seqs
   int maxp = 0;
   bool held = false;  // some sequence drafts from its held prompt row (its first drafts)
+  std::vector<char> hseq;  // (P3264: which of `on` draft from their held prompt row)
   for (size_t b = 0; b < seqs.size(); b++) {
     SpecSeq& q = *seqs[b];
     const MtpRows& r = rows[b];
@@ -894,6 +907,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     for (int k = 0; k < P.ND; k++) P.h_ctr[size_t(k) * P.S + bi] = (uint64_t(uint32_t(q.pos + 1 + k))) | (nonce << 32);
     maxp = std::max(maxp, q.pos - 1);
     on.push_back(&q), on_ix.push_back(int(b));
+    hseq.push_back(char(r.n == 0));  // (a held prompt row: this request's first drafts)
   }
   const int B = int(on.size()), M = int(P.h_ids.size());
   if (!B) return;
@@ -931,7 +945,12 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   const bool joint = P.cost.on();  // the round's lengths by the cost table (lengths())
   // the whole chain: a given count; P684 off; with a cost table — the full chain (lengths() picks the verified rows);
   // else rule.fixed (core/spec.h)
-  const int ke = kov > 0 ? std::min(P.ND, kov) : !adapt || joint ? P.NC : std::min(P.NC, std::max(1, spec.rule.fixed));
+  int ke = kov > 0 ? std::min(P.ND, kov) : !adapt || joint ? P.NC : std::min(P.NC, std::max(1, spec.rule.fixed));
+  // P3264 mtp_first1: a request's first round (its drafts from the held prompt row) verifies one draft at most — a
+  // fixed count by the round's kind, never by the drafts' content (exact: the target verifies them as any drafts); a
+  // call of only such rows draws only step 0
+  const bool first1 = held && kov <= 0 && patch::on(patch::mtp_first1);
+  if (first1 && std::all_of(hseq.begin(), hseq.end(), [](char c) { return c != 0; })) ke = std::min(ke, 1);
   std::vector<int> nk(B, ke);
   int steps = ke;
   // greedy rows' q probability = their argmax's (the rules' input: P809's stopping rule, lengths())
@@ -972,6 +991,17 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     std::vector<float> qp(P.ND);
     std::vector<MtpLenSeq> lq;  // P3006: the round as lengths() will see it (the drafting sequences' qp so far)
     std::vector<float> lqp;
+    // P3372 mtp_lanes (with P3006, the call's sequences > 1): chain step n draws draft n + 1 for the live rows only —
+    // the sequences whose draft n + 1 lengths() picks in the round as it stands (each live sequence holding n + 1
+    // drafts, each stopped one its own); the others are dead from then on (their later drafts not kept, as P684's
+    // stopped rows) and their rows take a live row's routed ids (layer: kernels/mtp mtp_lane_ids) — the step reads only
+    // the live rows' experts. A live row's arithmetic is its own (batch-invariant kernels): its drafts are the base's.
+    // Still a stopping time (the choice reads the drawn drafts' qp and the tables), so exact speculative sampling; the
+    // verify lengths are lengths()' over the drafts kept — the base's except where its deeper drafts of one sequence
+    // would have made lengths() take another's draft it refused at the step's choice
+    const bool lm = lcut && B > 1 && patch::on(patch::mtp_lanes);
+    static const bool lmchk = std::getenv(PLUS_ENV("LMCHK")) != nullptr;  // (test-only: live rows vs the unmasked step)
+    static long c_steps = 0, c_rows = 0, c_bad = 0;
     auto decide = [&](int n) {  // after n drafts: which sequences draft n + 1
       if (lcut) {
         lq.assign(seqs.size(), MtpLenSeq{});
@@ -979,11 +1009,20 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
         lqp.assign(size_t(B) * (n + 1), 0.f);  // (qp[n]: draft n + 1's own, not drawn — never read for its own pick)
         for (int b = 0; b < B; b++) {
           float* x = lqp.data() + size_t(b) * (n + 1);
-          for (int i = 0; i < n; i++) x[i] = P.hprb[size_t(i) * P.S + b];
-          lq[on_ix[b]].qp = x, lq[on_ix[b]].drafts = n + 1;
+          const int d = std::min(nk[b], n);  // (P3372: a dead sequence holds its kept drafts)
+          for (int i = 0; i < d; i++) x[i] = P.hprb[size_t(i) * P.S + b];
+          lq[on_ix[b]].qp = x, lq[on_ix[b]].drafts = nk[b] < n ? nk[b] : n + 1;
         }
         const bool more = mtp_len_more(lq, P.cost, n);
         std::fill(go.begin(), go.end(), char(more));  // (a chain step draws every sequence's next draft)
+        if (lm && more) {
+          const std::vector<int> kk = mtp_lengths(lq, P.cost);
+          bool any = false;
+          for (int b = 0; b < B; b++) any |= bool(go[b] = char(nk[b] == n && kk[on_ix[b]] > n));
+          // (the chain-cost rule can draw a step whose draft n + 1 lengths() alone does not take yet: every live row)
+          if (!any)
+            for (int b = 0; b < B; b++) go[b] = char(nk[b] == n);
+        }
         return more;
       }
       bool any = false;
@@ -1003,16 +1042,48 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     std::fill(nk.begin(), nk.end(), 1);
     steps = 1;
     for (int k = 1; k < P.NC && decide(k); k++) {
+      bool dead = false;
+      if (lm) {
+        for (int b = 0; b < B; b++) P.hlv[b] = go[b], dead |= !go[b];
+        CUDA_CHECK(cudaMemcpyAsync(P.LV, P.hlv, size_t(B) * 4, cudaMemcpyHostToDevice, s));
+      }
+      P.lanes = lm;
       auto fk = [&] { P.chain_step(k, B, sel, bucket); };
       mark();
       if (gr) {
-        const std::vector<long> key{B, k, sel, bucket, P.head, long(P.gconf), -2, patch::hash()};
+        const std::vector<long> key{B, k, sel, bucket, P.head, long(P.gconf), -2, long(lm), patch::hash()};
         P.graphs.run(key, 1, P.c.graph_cap, s, fk, [&](int) { fk(); });
       } else {
         fk();
       }
       mark();
       P.get_step(k, B);
+      if (lmchk && dead) {  // the live rows' tokens, probabilities and g rows against the same step with every row live
+        std::vector<int> t1(B);
+        std::vector<float> p1(B);
+        std::vector<bf16> g1(size_t(B) * kH), g2(g1.size());
+        for (int b = 0; b < B; b++) t1[b] = P.htok[size_t(k) * P.S + b], p1[b] = P.hprb[size_t(k) * P.S + b];
+        CUDA_CHECK(cudaMemcpyAsync(g1.data(), P.step(P.G, k), g1.size() * 2, cudaMemcpyDeviceToHost, s));
+        for (int b = 0; b < B; b++) P.hlv[b] = 1;
+        CUDA_CHECK(cudaMemcpyAsync(P.LV, P.hlv, size_t(B) * 4, cudaMemcpyHostToDevice, s));
+        fk();
+        P.get_step(k, B);
+        CUDA_CHECK(cudaMemcpyAsync(g2.data(), P.step(P.G, k), g2.size() * 2, cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        c_steps++;
+        for (int b = 0; b < B; b++) {
+          if (!go[b]) continue;
+          c_rows++;
+          const float p2 = P.hprb[size_t(k) * P.S + b];
+          if (t1[b] != P.htok[size_t(k) * P.S + b] || std::memcmp(&p1[b], &p2, 4) ||
+              std::memcmp(g1.data() + size_t(b) * kH, g2.data() + size_t(b) * kH, size_t(kH) * 2))
+            c_bad++;
+        }
+        if (P.R == 0 && c_steps % 16 == 0)
+          qlog::info("lmchk", "%ld masked chain steps · %ld live rows · %ld differ from the unmasked step (token, q "
+                     "probability or g row)", c_steps, c_rows, c_bad);
+      }
+      P.lanes = false;
       for (int b = 0; b < B; b++) nk[b] += go[b];
       steps = k + 1;
     }
@@ -1060,7 +1131,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
                  (g_span - g_busy) / g_calls, double(g_pieces) / g_calls);
   }
   for (int b = 0; b < B; b++) {
-    const int n = nk[b];
+    const int n = first1 && hseq[b] ? std::min(nk[b], 1) : nk[b];  // (P3264)
     on[b]->drafts.resize(n), on[b]->qp.resize(n);
     for (int k = 0; k < n; k++) {
       on[b]->drafts[k] = P.htok[size_t(k) * P.S + b];

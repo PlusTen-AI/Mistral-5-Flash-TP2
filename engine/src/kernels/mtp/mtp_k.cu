@@ -384,6 +384,21 @@ __global__ void __launch_bounds__(256) k_rerank(const uint8_t* __restrict__ w, c
     else lh[size_t(b) * ldh + r] = y;
   }
 }
+// P3372 mtp_lanes: a dead row's routed ids ← the first live row's (that row is never written: no race)
+__global__ void k_lane_ids(int* __restrict__ ids, int k, int B, const int* __restrict__ live) {
+  __shared__ int a0;
+  if (threadIdx.x == 0) {
+    int a = -1;
+    for (int b = 0; b < B && a < 0; b++)
+      if (live[b]) a = b;
+    a0 = a;
+  }
+  __syncthreads();
+  const int a = a0;
+  if (a < 0) return;
+  for (int i = threadIdx.x; i < B * k; i += blockDim.x)
+    if (!live[i / k]) ids[i] = ids[a * k + i % k];
+}
 __global__ void k_gdump(const bf16* __restrict__ g, int B, int n, bf16* __restrict__ ring, unsigned* cnt, int cap) {
   __shared__ unsigned base;
   if (threadIdx.x == 0) base = atomicAdd(cnt, unsigned(B));
@@ -394,6 +409,12 @@ __global__ void k_gdump(const bf16* __restrict__ g, int B, int n, bf16* __restri
   }
 }
 }  // namespace
+
+void mtp_lane_ids(int* ids, int k, int B, const int* live, cudaStream_t s) {
+  if (B <= 1) return;
+  k_lane_ids<<<1, 128, 0, s>>>(ids, k, B, live);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void mtp_relu2(bf16* x, long n, float c, cudaStream_t s) {
   if (n <= 0) return;
