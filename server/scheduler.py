@@ -2117,10 +2117,14 @@ class Scheduler:
         # engine makes no drafter drafts); not at the cap (the server may end the reply or change that token there)
         follow = prop[k] if k + 1 < cap else -1
         self._flush()
-        toks = self.eng.spec_copy(r.slot.i, prop[:k], cap, follow, True)
+        # A second slot can begin before this slot resumes, replacing the
+        # target's shared verification rows. Draft now in multi-slot mode.
+        # Preserve the original follow token for the copy index below.
+        defer = len(self.slots) == 1
+        toks = self.eng.spec_copy(r.slot.i, prop[:k], cap, follow if defer else -1, True)
         self._lp_take([r])
         go = follow >= 0 and len(toks) == k + 1 and toks[-1] == follow
-        r.cp_nodraft = go
+        r.cp_nodraft = go and defer
         x = self.rstats.setdefault(1, [0, 0.0, 0.0, 0])
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)

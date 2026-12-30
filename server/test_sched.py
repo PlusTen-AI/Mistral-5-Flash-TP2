@@ -7,6 +7,7 @@ passed (an expected failure, XFAIL, names a known bug and does not fail the run;
 Scenes:
   same     greedy and seeded tokens are the same for plain decoding, draft rounds and draft + copy rounds (two requests
            at once), also with copies in shared rounds (decode.copy_shared); copy rounds ran
+  copyjoin a second request begins during a continuing solo copy (P168): no draft from stale verification rows
   pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
            rows); each request's tokens, drafts (MTP-style drafter), checkpoints and reuse = reading alone (plain,
            draft, draft + copy rounds)
@@ -355,6 +356,36 @@ def scene_same():
                       f"{diff(got[i], want['plain'][i])}")
         want[mode] = got
     check(want["plain"][0][:50] == (X[40:] + X)[:50], "the copy prompt was not continued by copying")
+
+
+def scene_copyjoin():
+    """A second request starts just after a full solo copy, before the next round."""
+    joined = []
+
+    class Arrival(FakeEngine):
+        def spec_copy(self, slot, copy, cap, follow, draft_next):
+            out = super().spec_copy(slot, copy, cap, follow, draft_next)
+            if not joined and len(out) == len(copy) + 1:
+                joined.append(R.ask(chat(69, 2), 23))
+            return out
+
+    X = text(400, 1)
+    for slots in (1, 2):
+        joined.clear()
+        R = Run(slots=slots, block=4, copy=True, eng=Arrival(mtp=True))
+        first = R.ask(X + X[:40], 230).wait()
+        for c in joined:
+            c.wait()
+        R.stop()
+        check(joined and first.fin == joined[0].fin == "length", "both requests must finish")
+        if slots == 1:
+            check(R.calls("spec_copy")[0][3] >= 0, "one slot should still defer a continuing copy")
+            want = first.out, joined[0].out
+        else:
+            check(any(len(ids) == 2 for ids, _, _ in R.calls("spec_round")), "the requests did not overlap")
+            # spec_begin for the second slot has replaced the first slot's verification rows.
+            check(not R.calls("spec_draft"), "resumed a copy draft after another slot began")
+            check((first.out, joined[0].out) == want, "tokens changed when the second request joined")
 
 
 def scene_b1():
@@ -4382,7 +4413,7 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"copyjoin": scene_copyjoin, "align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
