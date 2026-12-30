@@ -5,6 +5,7 @@ exported engine). python3 server/test_sched.py [-v] [scene …] → exit 0 = eve
 passed (an expected failure, XFAIL, names a known bug and does not fail the run; one that passes is reported).
 
 Scenes:
+  rowcap   a final prompt piece respects the unsplit prefill limit even with CHUNK_LAST headroom
   same     greedy and seeded tokens are the same for plain decoding, draft rounds and draft + copy rounds (two requests
            at once), also with copies in shared rounds (decode.copy_shared); copy rounds ran
   pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
@@ -265,7 +266,7 @@ class Run:
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
                  drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None,
-                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0):
+                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0, max_prefill_rows=0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -283,7 +284,8 @@ class Run:
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
                            prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer,
-                           vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last)
+                           vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last,
+                           max_prefill_rows=max_prefill_rows)
         self.disk_ok = None
         if disk is not None:  # [prefix]: {root, vkey, gib, resident, tps} — main.py's start, on the fake's files
             import diskcache
@@ -2949,6 +2951,23 @@ def scene_dsv():
         check(x[2] == y[2] and x[3] == y[3], f"{k}: checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
 
 
+def scene_rowcap():
+    """A full chunk can have a short tail even when the engine allocates room for both."""
+    for chunk, n, want in ((8192, 8192, [8192]), (8192, 8246, [8192, 54]),
+                           (8192, 8256, [8192, 64]), (8192, 16438, [8192, 8192, 54]),
+                           (8128, 8192, [8192]), (8128, 8194, [8128, 66])):
+        R = Run(slots=1, ctx=32768, chunk=chunk, every=8192, align=64, block=4, pool_gib=4.0,
+                inside=True, eng=FakeEngine(mtp=True, last_cks=True), last=64, max_prefill_rows=8192)
+        p = text(n, 29)
+        a = R.ask(p, 8).wait()
+        sizes = [piece[2] for piece in _pieces(R.eng, a.r.slot.i)]
+        b = R.ask(p, 8).wait()
+        R.stop()
+        check(sizes == want, f"chunk {chunk}, prompt {n}: read {sizes}, expected {want}")
+        check(a.fin == b.fin == "length" and a.out == b.out and b.r.cached > 0,
+              f"chunk {chunk}, prompt {n}: cached repeat changed or missed")
+
+
 def scene_tail():
     """Mistral 5 Flash's prompt settings (CKPT_ALIGN 64, chunk 8,192, checkpoint_inside, draft rounds) with the
     engine's last_ckpts and CHUNK_LAST 64 against without them: a lone cold prompt's last piece is one LAST step that
@@ -4388,7 +4407,7 @@ SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": sc
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
-          "dsv": scene_dsv, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
+          "dsv": scene_dsv, "rowcap": scene_rowcap, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

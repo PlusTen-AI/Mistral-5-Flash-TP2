@@ -486,7 +486,8 @@ class Scheduler:
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
                  gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0, vocab=0,
-                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0):
+                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0,
+                 max_prefill_rows=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -540,6 +541,12 @@ class Scheduler:
         # MODEL: server/model.py CHUNK_BIG (default 0: off) — a prompt chunk of up to this many rows (an engine that
         # takes it as one step when its memory allows, else as steps of server.chunk — the guaranteed size)
         self.pf_rows = max(chunk, int(chunk_big or 0))
+        # Provisioned step buffers can be larger than an unsplit prefill kernel accepts.
+        # Only fold the final tail into this chunk when the entire step fits.
+        if max_prefill_rows:
+            if self.pf_rows > max_prefill_rows:
+                raise ValueError(f"prefill chunk {self.pf_rows} exceeds the model limit of {max_prefill_rows} rows")
+            self.lastx = min(self.lastx, max_prefill_rows - self.pf_rows)
         # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
         self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
         # server.decode_rounds (≥ 1): loop passes a prompt call is at least apart while replies decode — the pass of a

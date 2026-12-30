@@ -46,10 +46,14 @@ CKPT_ALIGN = 64
 # MODEL: a prompt's last piece may read up to this many rows past server.chunk (with server.checkpoint_inside and the
 # binding's last_ckpts — the scheduler reads a lone prompt's last piece as one LAST step saving its planned points and
 # P146's prompt-end point inside it: the GDP state at a point can only be copied while a step passes it): a prompt of
-# k · 8,192 + 1 … 64 rows ends in one step of chunk + its rest, not a chunk and a step of the 1 … 64 rows (a short
+# chunk + 1 … 64 rows can fit in one step if MAX_PREFILL_ROWS allows it, saving a short final step (a short
 # step reads ~45 % of the routed experts: 137 ms at 31 rows, C–D 12-30 call_trace). The step buffers take chunk + 64
 # rows (engine_gib: +0.03 GiB a rank, CHUNK_GIB's rate)
 CHUNK_LAST = CKPT_ALIGN
+
+# A step with image embeddings skips prefill lanes. Its full row count must fit
+# lin_forward (engine/src/kernels/linear/linear.h, kMaxRows), including any tail.
+MAX_PREFILL_ROWS = 8192
 
 # MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): a
 # one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
