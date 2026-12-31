@@ -131,6 +131,22 @@ __global__ void __launch_bounds__(32) k_kv_store(const bf16* __restrict__ k, lon
   latent::kf::fp8x128f_store16(c.kv + row * kDsaRow, l, x, 0.f);
 }
 
+// P4836 dsa_qp: packed KV rows (the writer's bytes, row m of the step) → this rank's cache row of token pos[m], or — a
+// peer token with a stage (P4820) — the stage at its local index (dsa_kv_peer's view: the row dsa_kv_store writes there)
+__global__ void __launch_bounds__(32) k_kv_put(const uint8_t* __restrict__ rows, const int* __restrict__ slot,
+                                               const int* __restrict__ pos, DsaKv c, uint8_t* __restrict__ stage) {
+  const int m = blockIdx.x, l = threadIdx.x, t = __ldg(pos + m);
+  const long row = kv_row(c, __ldg(slot + m), t);
+  uint8_t* dst;
+  if (row >= 0) dst = c.kv + row * kDsaRow;
+  else if (stage && t >= 0) dst = stage + size_t(dsa_local(t, c.nrank)) * kDsaRow;
+  else return;
+  constexpr int kU = kDsaRow / 16;  // 33 uint4
+  const uint4* src = reinterpret_cast<const uint4*>(rows + size_t(m) * kDsaRow);
+  uint4* d = reinterpret_cast<uint4*>(dst);
+  for (int i = l; i < kU; i += 32) d[i] = __ldg(src + i);
+}
+
 // ================================================================================================================
 // Sparse MQA as a policy of the latent library (dec.cuh: decode / verify, chunks of 128 list entries + fold; pf.cuh:
 // prompt chunks, one pass a row). Base-2 scores (· log2 e / 16: the fork's sm_scale · LOG2E as one fp32) over K = dims
@@ -158,6 +174,8 @@ struct MqaP {
   float* ws;
   int h0;  // the call's first head (k_pfr's second half: 16; else 0)
   const uint8_t* stage = nullptr;  // P4820 dsa_rsplit (MqaPolT RS): the peer's rows by its local index (dsa.h)
+  // P4867 dsa_rcp: the output's 1/l as FlashMLA's fast-math build (o · rcp.approx(l), core/split.h sp_rcp) — else IEEE o / l
+  bool rcp = false;
 };
 // P4820: a listed token's code in the row split — this rank's cache row, or the peer's local index with kRsPeer set
 // (a stage row). The cache rows of one DSA layer stay below 2^30 (dsa_attn_rs checks)
@@ -220,22 +238,27 @@ struct MqaPolT {
     latent::kf::fp8x128f_expand<(latent::dec::row_stride<MqaPolT>() * 2 - kDsaRow)>(row, lane);
   }
   // decode, G = 1: o / l (no keys: 0) and the lse
+  // (P4867 P.rcp: o · rcp(l) — FlashMLA's output_scale = __fdividef(1, l) under --use_fast_math, then o · scale)
+  __device__ __forceinline__ static float onorm(const MqaP& P, float v, float l, float rl) {
+    return P.rcp ? __fmul_rn(v, rl) : __fdiv_rn(v, l);
+  }
   __device__ __forceinline__ static void dec_head(const MqaP& P, int r, int hs, int h, float m, float l, float& a,
-                                                  float&, int& c) {
-    a = l, c = m == -INFINITY;
+                                                  float& b, int& c) {
+    a = l, b = P.rcp ? sp_rcp(l) : 0.f, c = m == -INFINITY;
     mqa_lse(P, r, P.h0 + 16 * hs + h, m, l);
   }
   __device__ __forceinline__ static void dec_out2(const MqaP& P, int r, int hs, int h, int d, float v0, float v1,
-                                                  float a, float, int c) {
-    mqa_store2(P, r, P.h0 + 16 * hs + h, d, c ? 0.f : __fdiv_rn(v0, a), c ? 0.f : __fdiv_rn(v1, a));
+                                                  float a, float b, int c) {
+    mqa_store2(P, r, P.h0 + 16 * hs + h, d, c ? 0.f : onorm(P, v0, a, b), c ? 0.f : onorm(P, v1, a, b));
   }
   __device__ __forceinline__ static void fold_out(const MqaP& P, int r, int hs, int h, int d, float4 v, float m,
                                                   float l, bool first) {
     const bool none = m == -INFINITY;
     const int hh = P.h0 + 16 * hs + h;
+    const float rl = P.rcp ? sp_rcp(l) : 0.f;
     if (first) mqa_lse(P, r, hh, m, l);
-    mqa_store2(P, r, hh, d, none ? 0.f : __fdiv_rn(v.x, l), none ? 0.f : __fdiv_rn(v.y, l));
-    mqa_store2(P, r, hh, d + 2, none ? 0.f : __fdiv_rn(v.z, l), none ? 0.f : __fdiv_rn(v.w, l));
+    mqa_store2(P, r, hh, d, none ? 0.f : onorm(P, v.x, l, rl), none ? 0.f : onorm(P, v.y, l, rl));
+    mqa_store2(P, r, hh, d + 2, none ? 0.f : onorm(P, v.z, l, rl), none ? 0.f : onorm(P, v.w, l, rl));
   }
   // prefill: o · (2^(ref − m) / l) a head (no keys: 0), and the lse
   __device__ __forceinline__ static bool listed(const MqaP&) { return true; }
@@ -247,7 +270,9 @@ struct MqaPolT {
   }
   __device__ __forceinline__ static float pf_head(const MqaP& P, int r, int hs, int h, float m, float l, float rp) {
     mqa_lse(P, r, P.h0 + 16 * hs + h, m, l);
-    return m == -INFINITY ? 0.f : __fdiv_rn(latent::ex2(__fsub_rn(rp, m)), l);
+    if (m == -INFINITY) return 0.f;
+    const float f = latent::ex2(__fsub_rn(rp, m));  // (P4867: f · rcp(l) — FlashMLA's o · rcp(l) where ref = m, f = 1)
+    return P.rcp ? __fmul_rn(f, sp_rcp(l)) : __fdiv_rn(f, l);
   }
   __device__ __forceinline__ static void pf_out2(const MqaP& P, int r, int hs, int h, int d, float x0, float x1) {
     mqa_store2(P, r, P.h0 + 16 * hs + h, d, x0, x1);
@@ -264,7 +289,8 @@ static_assert(latent::dec::row_stride<MqaPol>() == 2 * kDsaDim + 8 && latent::de
 static_assert(latent::dec::row_stride<MqaPol>() * 2 - kDsaRow == 512, "an FP8 row in the slot's upper bytes");
 
 // the rank merge of (row, head): grid M · nh, 64 threads × 4 dims (core/split.h, world 2, rank order)
-template <bool BF, bool PDL = false>
+// RCP (P4867 dsa_rcp): lse_mix's · sp_rcp(den) form (FlashMLA's split combine, acc · (1.0f / Σ) under fast math)
+template <bool BF, bool PDL = false, bool RCP = false>
 __global__ void __launch_bounds__(64) k_merge(const void* __restrict__ p0, const float* __restrict__ l0,
                                               const void* __restrict__ p1, const float* __restrict__ l1, long ldp,
                                               long ldl, int h0, int nh, bf16* __restrict__ o, long ldo) {
@@ -289,7 +315,7 @@ __global__ void __launch_bounds__(64) k_merge(const void* __restrict__ p0, const
 #pragma unroll
   for (int k = 0; k < 4; k++) {
     const float ab[2] = {a[k], b[k]};
-    z[k] = lse_mix(ab, w, den);
+    z[k] = lse_mix<2, RCP>(ab, w, den);
   }
   *reinterpret_cast<uint2*>(o + (size_t)r * ldo + (size_t)hi * kDsaDim + 4 * tid) =
       make_uint2(pack2(z[0], z[1]), pack2(z[2], z[3]));
@@ -373,11 +399,30 @@ int stride_for(int nmax) {
 #define IDX_CHK(s, what) chk_stage(s, what, 12288 + __LINE__)
 // one score pass (kernels/idxsel score.cuh): the base k_score — this rule's 8 heads fill its n8 tile (Nano's P2973
 // k_score_rp, two rows' 4 heads a tile, has nothing to pack here and is not built: score.cuh asserts ≤ 4 heads)
+// k_score's KO form 8 (score.cuh: P1447 idx_score_pipe) — the base's grid
+int g_score_ko = -1;  // tests (idx_score_ko: 0 the base, 8 the pipelined form): −1 by the patch
+template <int KO, int kMode, bool kSkip>
+void score_ko(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int r0, int rows,
+              const idxsel::Keys& K, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
+              uint32_t* ck, int* cg, long cand_ld) {
+  if (imax <= 0 || rows <= 0) return;
+  idxsel::k_score<R, kMode, kSkip, false, KO>
+      <<<dim3((imax + idxsel::kCG - 1) / idxsel::kCG, (rows + idxsel::kCR - 1) / idxsel::kCR + B), dim3(256), 0, s>>>(
+          q8, wq, seqs, B, r0, rows, K, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+}
+// pipe: a prompt step's call (P1447 idx_score_pipe applies; decode / verify keep the base)
 template <int kMode, bool kSkip = false>
 void iscore(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int r0, int rows,
             const idxsel::Keys& K, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt, uint32_t* ck,
-            int* cg, long cand_ld, bool pdl = false) {
+            int* cg, long cand_ld, bool pdl = false, bool pipe = false) {
   static_assert(kIdxHeads == 8, "one full n8 tile of heads (k_score: ≤ 8)");
+  const int ko = pdl ? 0 : g_score_ko >= 0 ? g_score_ko : pipe && patch::on(patch::idx_score_pipe) ? 8 : 0;
+#define KO_(k) score_ko<k, kMode, kSkip>(imax, s, q8, wq, seqs, B, r0, rows, K, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld)
+  switch (ko) {
+    case 8: return KO_(8);
+    default: break;
+  }
+#undef KO_
   idxsel::score<R, kMode, kSkip>(imax, false, pdl, s, q8, wq, seqs, B, r0, rows, K, st, L, Lk, ldl, T0, cnt, ck, cg,
                                  cand_ld);
 }
@@ -564,22 +609,24 @@ __global__ void __launch_bounds__(256) k_thr_pick(const DsaCand* __restrict__ ca
                                                   long ldx, const DsaSeq* __restrict__ seqs, int B, int rank,
                                                   int nrank, int* __restrict__ idx, int* __restrict__ cnt) {
   __shared__ int wc[8];
+  __shared__ int s_lo;  // (REC: the share's entries with a local index below 2^16 — rsplit.cuh HI, P4872)
   const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   int* orow = idx + (size_t)row * kDsaLd;
   uint8_t* rec = REC ? const_cast<uint8_t*>(x) + (size_t)row * ldx + kRsSrc : nullptr;
   const int p = idxsel::row_pos(seqs, B, row);
   if (p < 0) {
     if (tid == 0) cnt[row] = 0;
-    if (REC && tid == 0) idxsel::rs::rec_count(rec, 0);
+    if (REC && tid == 0) idxsel::rs::rec_count(rec, 0), idxsel::rs::rec_low(rec, 0);
     return;
   }
   if (p + 1 <= kK) {  // dense: this rank's tokens of 0 … p
     const int own = idxsel::local_count<DsaRule>(p + 1, rank, nrank);
     for (int u = tid; u < own; u += 256) orow[u] = idxsel::global<DsaRule>(u, rank, nrank);
     if (tid == 0) cnt[row] = own;
-    if (REC && tid == 0) idxsel::rs::rec_count(rec, own);
+    if (REC && tid == 0) idxsel::rs::rec_count(rec, own), idxsel::rs::rec_low(rec, own);
     return;
   }
+  if (REC && tid == 0) s_lo = 0;  // (before the __syncthreads_count below)
   const uint8_t* xr = x + (size_t)row * ldx;
   const int2 lu = *reinterpret_cast<const int2*>(xr + kThrLU);
   const int L = lu.x, U = lu.y, nb = *reinterpret_cast<const int*>(xr + kThrFx2 + kThrRec);
@@ -615,14 +662,23 @@ __global__ void __launch_bounds__(256) k_thr_pick(const DsaCand* __restrict__ ca
   __syncthreads();
   int pre = inc - c;
   for (int v = 0; v < w; v++) pre += wc[v];
+  int lo = 0;
 #pragma unroll
   for (int r = 0; r < 8; r++)
     if (gs[r] >= 0) {
-      if constexpr (REC) idxsel::rs::rec_put(rec, pre, dsa_local(gs[r], nrank));
+      if constexpr (REC) {
+        const int lg = dsa_local(gs[r], nrank);
+        idxsel::rs::rec_put(rec, pre, lg);
+        lo += lg < 0x10000;
+      }
       orow[pre++] = gs[r];
     }
   if (tid == 0) cnt[row] = kr;
-  if (REC && tid == 0) idxsel::rs::rec_count(rec, max(kr, 0));
+  if constexpr (REC) {
+    if (lo) atomicAdd(&s_lo, lo);  // (an integer sum: the same count in any order)
+    __syncthreads();
+    if (tid == 0) idxsel::rs::rec_count(rec, max(kr, 0)), idxsel::rs::rec_low(rec, s_lo);
+  }
 }
 
 }  // namespace
@@ -641,6 +697,12 @@ void dsa_kv_store(const bf16* k, long ldk, const bf16* v, long ldv, const int* s
   if (ldk % 8 || ldv % 8) qlog::fail("dsa", "kv_store: ld %ld %ld", ldk, ldv);
   if (pdl_more(M)) p380::launch(k_kv_store<true>, dim3(M), dim3(32), 0, s, k, ldk, v, ldv, slot, pos, c);
   else k_kv_store<false><<<M, 32, 0, s>>>(k, ldk, v, ldv, slot, pos, c);
+}
+
+void dsa_kv_put(const uint8_t* rows, const int* slot, const int* pos, int M, DsaKv c, uint8_t* stage, cudaStream_t s) {
+  if (M <= 0) return;
+  static_assert(kDsaRow % 16 == 0, "kv_put: whole uint4 a row");
+  k_kv_put<<<M, 32, 0, s>>>(rows, slot, pos, c, stage);
 }
 
 void idx_kstore(const bf16* ik, long ldk, IdxNorm kn, const int* slot, const int* pos, int M, DsaKeys c,
@@ -667,7 +729,8 @@ void idx_score(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, in
                DsaKeys c, float* L, int ldl, cudaStream_t s) {
   const int ul = row_local(max_pos, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
-  iscore<0>(ul, s, q8, wq, seqs, B, r0, rows, keys_of(c), 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0);
+  iscore<0>(ul, s, q8, wq, seqs, B, r0, rows, keys_of(c), 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0, false,
+            g_score_ko >= 0);  // (tests: idx_score_ko's form; the engine's P814 decode scores: the base)
 }
 
 size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
@@ -727,7 +790,8 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     const int ns = idxsel::sample_count(p.nmax, p.st);
     for (int r0 = 0; r0 < M; r0 += P) {
       const int rows = std::min(P, M - r0);
-      iscore<1>(ns, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, Lk, p.ldk, nullptr, nullptr, nullptr, nullptr, 0);
+      iscore<1>(ns, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, Lk, p.ldk, nullptr, nullptr, nullptr, nullptr, 0,
+                false, true);
       IDX_CHK(s, "idx.sample");
       if (cs2)
         idxsel::k_t0x<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, p.ldk, seqs, B, r0, c.rank, c.nrank, p.st, T0, cnt,
@@ -741,9 +805,9 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
       IDX_CHK(s, "idx.t0");
       if (app)
         iscore<2, true>(idxsel::ns_count(p.nmax, p.st), s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, nullptr, 0, T0,
-                        cnt, ck, cg, p.ldc);
+                        cnt, ck, cg, p.ldc, false, true);
       else
-        iscore<2>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg, p.ldc);
+        iscore<2>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg, p.ldc, false, true);
       IDX_CHK(s, "idx.cands");
       if (cs2)
         idxsel::k_csel2<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, p.ldc, cnt, T0, smx, seqs, B, r0, c.rank,
@@ -763,12 +827,33 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
   DsaCand* lb = la + size_t(P) * p.nch * LL;
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
-    iscore<0>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, 1, L, nullptr, p.ldl, nullptr, nullptr, nullptr, nullptr, 0, pdl);
+    iscore<0>(p.nmax, s, q8, wq, seqs, B, r0, rows, K, 1, L, nullptr, p.ldl, nullptr, nullptr, nullptr, nullptr, 0, pdl,
+              prefill);
     IDX_CHK(s, "idx.score");
     idxsel::select_dense<R>(L, p.ldl, seqs, B, r0, rows, c.rank, c.nrank, p.nch, la, lb, cand + (size_t)r0 * LL, pdl,
                             s);
     IDX_CHK(s, "idx.dense");
   }
+}
+
+// P1448 dsa_fk: one rank list a row that already is the row's top 2048 (idx_select over every key) → its final list —
+// k_mergew's final form at one list (total ≤ K: every entry selected, at its index) without the merge's radix and
+// prefix passes: the dense rows, the entries' tokens, final_tail — idx_merge(cand, 1, …)'s bytes
+__global__ void __launch_bounds__(256) k_fk_list(const DsaCand* __restrict__ cand, const DsaSeq* __restrict__ seqs,
+                                                 int* __restrict__ idx, int* __restrict__ cnt) {
+  const int row = blockIdx.x;
+  const int p = idxsel::row_pos(seqs, 1, row);
+  if (idxsel::dense_row<R, 256>(p, row, idx, cnt)) return;
+  const DsaCand* a = cand + (size_t)row * kDsaLd;
+  const int K = min(R::kTop, idxsel::list_count<R>(a));
+  int* orow = idx + (size_t)row * R::kLd;
+  for (int i = threadIdx.x; i < K; i += 256) orow[i] = a[i].g;
+  idxsel::final_tail<R, 256>(orow, K, p, row, cnt);
+}
+void dsa_fk_list(const DsaCand* cand, const DsaSeq* seqs, int M, int* idx, int* cnt, cudaStream_t s) {
+  if (M <= 0) return;
+  static_assert(DsaRule::kPool == 1 && idxsel::list_len<R>() == kDsaLd, "one token an entry, lists of kLd");
+  k_fk_list<<<M, 256, 0, s>>>(cand, seqs, idx, cnt);
 }
 
 void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M, int* idx, int* cnt, cudaStream_t s) {
@@ -777,7 +862,19 @@ void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M,
 }
 
 void idx_force_path(int path) { g_path = path; }
+void idx_score_ko(int ko) { g_score_ko = ko; }
 void dsa_pf_form(int form) { g_pf_form = form; }
+
+__global__ void k_test_onorm(const float* o, const float* l, int n, bool rcp, float* y) {
+  const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  MqaP P{};
+  P.rcp = rcp;
+  y[i] = MqaPol::onorm(P, o[i], l[i], rcp ? sp_rcp(l[i]) : 0.f);
+}
+void dsa_test_onorm(const float* o, const float* l, int n, bool rcp, float* y, cudaStream_t s) {
+  if (n > 0) k_test_onorm<<<(n + 255) / 256, 256, 0, s>>>(o, l, n, rcp, y);
+}
 
 void idx_thr_fence(const DsaCand* cand, int M, uint8_t* x, long ldx, cudaStream_t s) {
   if (M <= 0) return;
@@ -800,7 +897,9 @@ void idx_thr_pick(const DsaCand* cand, const uint8_t* x, long ldx, const DsaSeq*
 void dsa_rs_merge(int* idx, int* cnt, const uint8_t* x, long ldx, const DsaSeq* seqs, int B, int r0, int rows, int rank,
                   cudaStream_t s) {
   static_assert(kRsRec == idxsel::rs::rec_bytes<DsaRule>(), "dsa.h's record = rsplit.cuh's");
-  idxsel::rs::merge<DsaRule>(idx, cnt, x + kRsDst + size_t(1 - rank) * kRsRec, ldx, seqs, B, r0, rows, rank, s);
+  // (HI records: P4872 dsa_rs_long's positions to kRsMaxPosHi; below 2^17 the low count is the whole share — the same
+  // list)
+  idxsel::rs::merge<DsaRule, true>(idx, cnt, x + kRsDst + size_t(1 - rank) * kRsRec, ldx, seqs, B, r0, rows, rank, s);
 }
 
 void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const int* slot, int M, DsaKv c,
@@ -811,11 +910,14 @@ void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const 
   MqaP P;
   P.q = q, P.ldq = ldq, P.list = idx, P.cnt = cnt, P.ld = kDsaLd, P.nch = kMaxCh, P.slot = slot, P.c = c;
   P.out = DsaOut{}, P.out.o = o, P.out.ldo = ldo, P.M = M, P.G = 1, P.ws = nullptr, P.h0 = 0, P.stage = stage;
-  // the prefill forms of dsa_attn (the same choice: P2974 below kPfxMaxPos, P2970, else k_pf) on the RS policy
-  const int form = g_pf_form >= 0                                                       ? g_pf_form
-                   : patch::on(patch::dsa_pfx) && max_pos >= 0 && max_pos < kPfxMaxPos ? 2
-                   : patch::on(patch::dsa_pfm)                                        ? 1
-                                                                                      : 0;
+  P.rcp = patch::on(patch::dsa_rcp);
+  // the prefill forms of dsa_attn (the same choice: P2974 below kPfxMaxPos, P2970, else k_pf) on the RS policy —
+  // P4839 dsa_rs_pfx: k_pfz at every position of the split (its rows < kRsMaxPos, P4872: < kRsMaxPosHi)
+  const bool pfx = patch::on(patch::dsa_pfx) && max_pos >= 0 && (max_pos < kPfxMaxPos || patch::on(patch::dsa_rs_pfx));
+  const int form = g_pf_form >= 0                    ? g_pf_form
+                   : pfx                             ? 2
+                   : patch::on(patch::dsa_pfm)       ? 1
+                                                     : 0;
   switch (form) {
     case 1: return pfr_launch<2, 4, MqaPolRs16>(P, M, s);
     case 2: return pfz_launch<2, 4, false, MqaPolRs>(P, M, s);
@@ -839,7 +941,7 @@ void dsa_attn(const bf16* q, long ldq, const int* idx, const int* cnt, const int
   if (c.nrank == 1 && !out.o) qlog::fail("dsa", "attn: no output");
   MqaP P;
   P.q = q, P.ldq = ldq, P.list = idx, P.cnt = cnt, P.ld = kDsaLd, P.nch = kMaxCh, P.slot = slot, P.c = c;
-  P.out = out, P.M = M, P.ws = static_cast<float*>(ws), P.h0 = 0;
+  P.out = out, P.M = M, P.ws = static_cast<float*>(ws), P.h0 = 0, P.rcp = patch::on(patch::dsa_rcp);
   if (c.nrank == 1) P.out.part = nullptr;
   if (prefill) {  // one pass a row (pf.cuh): P2974 dsa_pfx k_pfz below kPfxMaxPos (pfx.cuh: two tiles a round, the
                   // same bits), P2970 dsa_pfm k_pfr (the same bits; 2 raw tile buffers, 4 CTAs an SM; a launch a
@@ -890,11 +992,16 @@ void dsa_merge(const void* p0, const float* l0, const void* p1, const float* l1,
                int M, int h0, int nh, bf16* o, long ldo, cudaStream_t s) {
   if (M <= 0 || nh <= 0) return;
   if (h0 < 0 || h0 + nh > kDsaHeads || ldp % 4 || ldo % 4) qlog::fail("dsa", "merge: heads %d+%d, ld %ld %ld", h0, nh, ldp, ldo);
-  if (pdl_more(M)) {
-    if (part_bf16) p380::launch(k_merge<true, true>, dim3(M * nh), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
-    else p380::launch(k_merge<false, true>, dim3(M * nh), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
-  } else if (part_bf16) k_merge<true><<<M * nh, 64, 0, s>>>(p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
-  else k_merge<false><<<M * nh, 64, 0, s>>>(p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
+  auto go = [&](auto rc) {
+    constexpr bool R = decltype(rc)::value;
+    if (pdl_more(M)) {
+      if (part_bf16) p380::launch(k_merge<true, true, R>, dim3(M * nh), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
+      else p380::launch(k_merge<false, true, R>, dim3(M * nh), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
+    } else if (part_bf16) k_merge<true, false, R><<<M * nh, 64, 0, s>>>(p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
+    else k_merge<false, false, R><<<M * nh, 64, 0, s>>>(p0, l0, p1, l1, ldp, ldl, h0, nh, o, ldo);
+  };
+  if (patch::on(patch::dsa_rcp)) go(std::true_type{});  // (P4867)
+  else go(std::false_type{});
 }
 
 }  // namespace PLUS_NS

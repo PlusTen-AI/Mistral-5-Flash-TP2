@@ -177,6 +177,7 @@ import ext  # noqa: E402
 t0 = time.time()
 try:
     m = ext.load("moe", ["src/kernels/moe/moe.cu", "tests/bind/moe_k.cu", "src/model/patches.cc"], log=a.log)
+    m.patch("moe_y_bf16", False)  # (P4845 off: this file checks the base's fp32 y; test_moe_fitq.py --ybf its bf16 form)
     O = None
     if not a.no_old:
         wrap = os.path.join(STAGE, "moe_old_wrap.cu")

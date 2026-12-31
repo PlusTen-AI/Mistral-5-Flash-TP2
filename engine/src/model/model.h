@@ -69,6 +69,7 @@ static_assert(kMaxSeqRows == 16, "server/model.py VERIFY_ROWS names this value")
 constexpr int kMtpDrafts = 6;     // the MTP chain's most drafts a round (server/model.py DRAFTS; the card's
                                   // num_speculative_tokens 3 = the trained depth — the stopping rules pick each round's)
 constexpr int kDecMaxRows = 128;  // a decode-kind step's rows (kernels' dec limit)
+constexpr int kSideSplit = 8;    // P4999 side_split: P4683's sh.w1 side up to these step rows, P4681's routing above
 constexpr int kMaxLanes = 16;
 constexpr int kCiMax = 4;     // server.checkpoint_inside: saves inside one step at most (last_ckpts)
 constexpr int kCiAlign = 64;  // server.checkpoint_inside: the saved point's multiple (an indexer-key row's tokens)
@@ -281,6 +282,7 @@ class Engine {
   size_t weight_bytes() const { return W_.bytes; }
 
   struct Bufs;  // layer.h
+  static constexpr int kLayN = 31;  // P4821: the phase buffers (model.cc lay_mem)
 
   // (layer.cc's op lambdas)
   // (ld: the source's row stride in bytes, 0 = row_bytes)
@@ -331,6 +333,20 @@ class Engine {
   size_t idx_ws_bytes_ = 0;
   std::unique_ptr<Bufs> b_;
   size_t buf_bytes_ = 0;  // the step buffers' device bytes
+  // P4821 pf_arena (read at init; model.cc alloc_buffers): the step buffers that live inside one phase of a block — the
+  // mixer's (GDP / DSA), the FFN's after the experts, and the FFN read / shortcut / mixer output between them — have two
+  // layouts: lay_[1] for prompt steps (one arena, buffers of phases that never overlap in a prompt plan's issue order
+  // share bytes), lay_[0] for decode-kind steps (their own small set, kDecLayRows rows: decode plans' side streams run
+  // ops of different phases at once). Without the patch both are the same MR-row buffers (the base layout). use_layout
+  // puts one into Bufs and the program's buffers before a step's plan. The other step buffers (S, E, A, the routing,
+  // HN, the logit rows) are shared, as before
+  void* lay_[3][kLayN] = {};  // (decode set, prompt set, M5F_ARENA_AB's base set)
+  void* moe_ext_[3] = {};      // P4821: the MoE scratch's xh / xd / y per layout (null: its own, decode-size)
+  int lay_cur_ = -1;
+  bool arena_ = false, arena_ab_ = false;
+  size_t arena_bytes_ = 0, dec_lay_bytes_ = 0;
+  std::vector<void*> bufmem_;  // alloc_buffers' allocations (each freed once)
+  void use_layout(bool prompt);
   bf16* HN_ = nullptr;
   float* LOG_ = nullptr;
   std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made by warm() before the pool is sized, else at its first call)
@@ -365,6 +381,7 @@ class Engine {
   cudaStream_t rd_s_ = nullptr;
   cudaEvent_t rd_ev_[2] = {};
   int* d_iota_ = nullptr;   // [max_rows]: 0, 1, … (layer.cc: the route's rows into / out of RWP by gather_rows)
+  bool owo_loaded_ = false;  // P4861: every GDP block's whole wo loaded (load_model with the patch on)
   bool rwp_step_ = false;   // this step runs the lanes plan with P261 (SP): the route's rows go through RWP
   // P4820 dsa_rsplit (layer.cc): this step's rows [0, rs_split_) take the DSA row split (a one-sequence prompt step:
   // its rows below kRsMaxPos) — slot rs_slot_ from position rs_p0_; the stages lack the peer's rows from rs_from_
@@ -379,8 +396,38 @@ class Engine {
   uint64_t rs_have_gen_ = 0;
   std::vector<uint64_t> kv_gen_;  // per slot: bumped when rows below its history may change (reset, set_history, ckpt)
   bool rs_alloc();                // the stages (at init with the patch on, else at the first such step); false: none
-  uint8_t* rs_stage(int di) const { return rs_stage_ + size_t(di) * kRsStageRows * kDsaRow; }
+  // P4872 dsa_rs_long: the stages' rows a layer (kRsStageRowsHi when made with the patch on, else kRsStageRows) and the
+  // split's reach this step (kRsMaxPosHi with the patch on and the long stages, else kRsMaxPos)
+  int rs_stage_rows_ = kRsStageRows;
+  int rs_lim() const;  // (model.cc)
+  uint8_t* rs_stage(int di) const { return rs_stage_ + size_t(di) * rs_stage_rows_ * kDsaRow; }
   int rs_gather(int di, bool async, cudaStream_t s);  // dsa.ctx's collective (a ticket, or −1)
+  // P1448 dsa_fk (layer.cc dsa.kctx / kstore / sel / merge): a P4836 lanes step (fk_on_) selects each rank's attended
+  // rows (rs_rows' part) against every index key of the slot — both ranks' keys of positions below kRsMaxPos in one
+  // stage a layer, in token order ([kDsaLayers][kRsMaxPos / 64] blocks of 8448 B: the key cache's block form, one rank's
+  // view: token t at block t / 64) — the global top 2048 directly (no threshold exchange, no share records). The stage
+  // holds slot fk_have_slot_'s keys below fk_have_ while its kv_gen_ is fk_have_gen_; dsa.kctx fetches fk_from_ … the
+  // step's start a layer (fk_gather); each step's rows are written by dsa.kstore. d_fkseq_: the lanes' own-part views
+  bool fk_on_ = false, fk_tried_ = false;
+  int fk_from_ = 0, fk_have_slot_ = -1;
+  long fk_have_ = 0;
+  uint64_t fk_have_gen_ = 0;
+  bool fk_ready_ = false;  // (fk_alloc done: the key stages placed — fk_shared_ / fk_own_)
+  DsaSeq* d_fkseq_ = nullptr;
+  std::vector<DsaSeq> fkseq_;
+  static constexpr long kFkBlockBytes = 64L * kIdxKeyRow, kFkBlocks = kRsMaxPos / 64;
+  bool fk_alloc();
+  // P4913 fk_in_rs (read at init): the key stages in the upper half of each layer's P4872 stage (fk_shared_); fk_own_:
+  // their own block (the patch off at init, or M5F_FK_AB) — fk_in_ the form this step uses (run_step)
+  bool fk_shared_ = false, fk_in_ = false, fk_ab_ = false;
+  uint8_t* fk_own_ = nullptr;
+  DsaKeys fk_keys(int di) const {
+    DsaKeys k;
+    k.keys = fk_in_ ? rs_stage(di) + size_t(kRsStageRows) * kDsaRow : fk_own_ + size_t(di) * kFkBlocks * kFkBlockBytes;
+    k.slot_blocks = 0, k.rank = 0, k.nrank = 1;
+    return k;
+  }
+  int fk_gather(int di, bool async, cudaStream_t s);  // dsa.kctx's collective (a ticket, or −1)
   int* d_vrows_ = nullptr;  // vision: the given rows (device [max_rows]), their count, the embeddings
   bf16* d_zrow_ = nullptr;  // vision: a zero row [kHidden] (mtp_before_step: the rank without the tower's output)
   int nv_ = 0;
@@ -403,6 +450,10 @@ class Engine {
   // ran — dsa.selx / dsa.merge, dsa.attn.x / dsa.omerge skip it (host, while the plan is issued)
   persist::Chain ps_sel_, ps_om_;
   bool lat_mix_on() const;
+  // P4681 moe_route_side's placement at M step rows: the patch, or P4999 side_split above kSideSplit rows (layer.cc)
+  bool route_side_at(int M) const;
+  // P4989 inproj_cap: the GDP input group's CTA cap in block L at M rows this step (0: none — model.cc)
+  int inproj_ctas(int L, int M) const;
   bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<DsaSeq> dseq_, ldseq_;

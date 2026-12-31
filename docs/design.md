@@ -93,7 +93,7 @@ and rounded once in the write.
 
 ## Scheduler (`server/scheduler.py`)
 
-- Slots (`server.slots`, 16): each running request holds one; prompts are read in 8,192-row prefill chunks, prompts
+- Slots (`server.slots`, 16): each running request holds one; prompts are read in 12,288-row prefill chunks (`server.chunk`), prompts
   that need several chunks taking turns one chunk each; while others decode, one decode round runs after each prompt
   call.
 - Decode is a speculative round over every decoding sequence: the drafts for each are verified in one target step, the

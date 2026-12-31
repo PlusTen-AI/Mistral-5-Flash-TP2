@@ -58,6 +58,14 @@ void lr_expand(const int* ci, const float* cv, int K, int parts, int B, int nh, 
 // routed ids of the first live row (ids [B][k] in place; no live row: unchanged) — the step's routed experts then read only
 // the live rows' experts (a dead row's pairs join those experts' items; every id stays a valid expert). One CTA.
 void mtp_lane_ids(int* ids, int k, int B, const int* live, cudaStream_t s);
+// P3272 mtp_fq6rr: cv[b][j] = lh[b][idx[b][j]] for j < K (the shortlist's logits in its order, after fitq_rerank wrote
+// them into the full rows) — P3244's row gather pieces.
+void lr_pick(const float* lh, long ldh, const int* idx, int K, int B, float* cv, cudaStream_t s);
+// P3271 mtp_mx8 (host, at load): w bf16 [n][k] row-major → MXFP8 — q e4m3 [n][k], sc ue8m0 [n][k / 32] (kernels/linear
+// lin_make's MXFP8 form: w = e4m3 · 2^(sc − 127)): per row and 32 k, sc = the biased exponent of fl(amax / 448) rounded
+// up (a power of two kept), q = e4m3_rn_satfinite(clamp(w · 2^(127 − sc), ±448)); an all-zero group sc 0, q 0 — Mia's
+// NemoChonk-Engine quantize_bf16_to_mxfp8 (its load-time MXFP8 of the MTP layer). k % 32 == 0.
+void mx8_quant(const bf16* w, int n, int k, uint8_t* q, uint8_t* sc);
 
 // (test-only, M5F_PROF_GDUMP) rows g [B][n] bf16 appended to ring [cap][n] at *cnt (atomic; rows past cap dropped)
 void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* cnt, int cap, cudaStream_t s);

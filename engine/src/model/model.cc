@@ -31,6 +31,7 @@
 #include "core/log.h"
 #include "core/mem.h"
 #include "core/stage.h"
+#include "kernels/glue/glue.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/patches.h"
@@ -39,6 +40,8 @@ namespace PLUS_NS {
 
 namespace {
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
+// P4981 pf_lane_fit: a lane's rows at least (common kernels/fitq kCacheRows: the A8 prompt GEMMs' decode cache floor)
+constexpr int kLaneFit = 2048;
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace and picks among paths that give the same list — dsa.md)
 int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
@@ -65,11 +68,18 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
   pc_ = std::make_unique<CommP>(*comm_);
-  W_ = load_model(*w_, LoadOpts{});  // (the MTP layer: the drafter's own upload below)
+  W_ = load_model(*w_, LoadOpts{});
+  {  // P4861: the whole wo in every GDP block (the same on every rank: the same table and patch state)
+    int ng = 0, nw = 0;
+    for (const BlockW& B : W_.blocks)
+      if (!B.dsa) ng++, nw += B.g.wof.fitq();
+    owo_loaded_ = ng && nw == ng;
+    if (nw) qlog::info("model", "rank %d · P4861 gdp_owo: the whole gdp.wo in %d of %d GDP blocks", c_.rank, nw, ng);
+  }  // (the MTP layer: the drafter's own upload below)
 
   // ---- workspaces (load time, whatever the patch state)
   const int MR = c_.max_rows;
-  msc_ = moe_scratch(MR);
+  msc_ = moe_scratch(MR, patch::on(patch::pf_arena));  // (P4821: its prompt-size xh / xd / y in the arena)
   {  // EXL3 / FITQ workspaces (qws_bytes: the linear's library): one a stream id of the plans (Nano's plans use the main stream only: sid 0) at the largest call
      // on it — every trunk linear at max_rows, the P1320 groups (GDP q | k | v | z, DSA q | k | v) at the decode rows,
      // the head at the logit rows (DeepSeek-V4.1's model.cc: a workspace is scratch, its size changes no call)
@@ -83,12 +93,18 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
         const QLin* g1[3] = {&d.qh[c_.rank], &d.wk, &d.wv};
         const QLin* g2[2] = {&d.oh[0], &d.oh[1]};
         b = std::max({b, qws_bytes_n(g, 4, kDecMaxRows), qws_bytes_n(g1, 3, kDecMaxRows), qws_bytes_n(g2, 2, kDecMaxRows)});
+        // (P4866 dsa_wo_tp2: wo's calls with the K cut — FITQ A8's centre sums a part each)
+        for (const QLin* w : {&d.oh[0], &d.oh[1], &d.wo}) {
+          QLin q = *w;
+          if (q.fitq()) q.f.kcut = kDsaQ / 2, b = std::max(b, qws_bytes(q, MR));
+        }
       } else if (B.dsa) {
         v = {&B.d.wq, &B.d.wk, &B.d.wv, &B.d.wo, &B.d.iq};
         const QLin* g[3] = {&B.d.wq, &B.d.wk, &B.d.wv};
         b = std::max(b, qws_bytes_n(g, 3, kDecMaxRows));
       } else {
         v = {&B.g.wq, &B.g.wk, &B.g.wv, &B.g.wz, &B.g.wo};
+        if (B.g.wof.fitq()) v.push_back(&B.g.wof);  // (P4861: the whole wo's row-owned calls)
         const QLin* g[4] = {&B.g.wq, &B.g.wk, &B.g.wv, &B.g.wz};
         b = std::max(b, qws_bytes_n(g, 4, kDecMaxRows));
       }
@@ -212,6 +228,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     if (long(c_.slots) * v.slot_rows >= kRsCacheRows || c_.max_rows > kRsMaxPos) rs_ok_ = false;
   }
   if (rs_ok_ && patch::on(patch::dsa_rsplit)) rs_alloc();
+  if (rs_ok_ && patch::on(patch::dsa_rsplit) && patch::on(patch::dsa_fk)) fk_alloc();
   {  // P4870 (layer.cc): every MoE block's up and every DSA block's wq / wo in their split layouts, TP2
     lat_ok_ = pc_ && pc_->world() == 2;
     for (const BlockW& B : W_.blocks)
@@ -305,19 +322,12 @@ Engine::~Engine() {
   exl3_ws_.clear();
   if (msc_) moe_scratch_free(msc_);
   if (ecnt_) cudaFree(ecnt_);
-  for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
+  for (void* p : {(void*)hold_, dsa_ws_, (void*)rs_stage_, (void*)fk_own_, (void*)d_fkseq_, (void*)d_gst_tbl_, (void*)d_grec_tbl_, (void*)d_fst_, (void*)d_frec_,
                   (void*)d_fn_, (void*)d_vrows_, (void*)d_zrow_, (void*)d_iota_, (void*)d_tap_rows_, tap_gather_})
     if (p) cudaFree(p);
-  if (b_) {
-    Bufs& b = *b_;
-    for (void* p : {(void*)b.S, (void*)b.E, (void*)b.A, (void*)b.C, (void*)b.FN, (void*)b.U, (void*)b.Y, (void*)b.DB,
-                    (void*)b.CORE, (void*)b.QKV, (void*)b.QN, (void*)b.IQ, (void*)b.KW, (void*)b.Q8, (void*)b.WQ,
-                    (void*)b.CAND, (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT, (void*)b.PART, (void*)b.LSE,
-                    (void*)b.PART2, (void*)b.LSE2, (void*)b.O, (void*)b.H1, (void*)b.F, (void*)b.SF, (void*)b.RL, (void*)b.RLT,
-                    (void*)b.RID, (void*)b.RW, (void*)b.RWP, (void*)b.Z, (void*)b.RP, (void*)b.RN, (void*)b.RT,
-                    (void*)b.HN, (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.GO})
-      if (p) cudaFree(p);
-  }
+  for (void* p : bufmem_) cudaFree(p);  // (alloc_buffers': the shared buffers, both layouts' sets, P4821's arena)
+  bufmem_.clear();
+  if (b_ && b_->GO) cudaFree(b_->GO);  // (taps)
   for (auto& [n, t] : taps_) cudaFree(t.d);
   pc_.reset();
   comm_.reset();
@@ -327,26 +337,181 @@ Engine::~Engine() {
     if (e) cudaEventDestroy(e);
 }
 
+namespace {
+// P4821 pf_arena's members (model.h lay_), in Bufs: the field, its program buffer (none: −1 — LSE / LSE2 / CNT ride with
+// PART / PART2 / IDX), its row bytes in the base layout and the widest row a decode-kind step gives it (P4870's SF / U /
+// RP rows), and its arena zone. A prompt plan runs on one main stream (core/program); a lanes plan runs a segment —
+// the ops between two collectives or kWhole calls — lane by lane, every lane's before the next segment's first, and
+// joins a collective before the first later call on its rows. So two buffers may share bytes when no segment holds a
+// live use of both (lanes own different rows of each, at different strides). The zones and when they are live:
+//   late   DSA: PART, LSE, PART2, LSE2, O — dsa.attn → dsa.omerge → dsa.wo (the SP run that ends with wr.attn)
+//   gdp    GDP: Y, DB, CORE — gdp.in → gdp.core → gdp.wo (and the run after it, should wo become row-owned)
+//   ffn    H1, F, SF, RP, RN, RT — the experts (kWhole) / w1 (after FN's gather) … wr.ffn, whose SP run also holds the
+//          next block's routing and may hold its mixer's front (a DSA front's SP ops: P4836)
+//   c      C — wr.ffn / wr.attn / wr.init … moe.router / moe.down (that same run)
+//   front  DSA: QKV, CAND, CAND2, IDX, CNT, QN, IQ, KW, Q8, WQ — dsa.qkv … dsa.attn (P4836's KVP: PART's first rows)
+//   fn, u  FN — wr.attn … w1; U — gdp.wo / dsa.wo … wr.attn
+//   qa     P4827 / P4828 (prompt only): QA8 — gdp.a8 (the FFN's last SP run) … gdp.inq, ffn.a8 (wr.attn's run) … w1q
+//          (across the experts); DBF — gdp.db (that SP run) … gdp.core. Never with front: a DSA block writes QA8
+//          after dsa.attn, and its front's SP run follows w1q
+//   moe    the routed experts' xh / xd / y (kernels/moe moe_scratch_ext): inside the experts call (kWhole) only
+// Offsets: late and gdp from 0 (GDP and DSA are different blocks), ffn from gdp's end (a GDP front may share a run
+// with the FFN's end), c from ffn's end, front from the largest of those ends (live with the FFN's end and C; dsa.attn
+// reads it while it writes late), fn and u from front's start (front is dead after dsa.attn; FN and U live with late,
+// gdp and each other — never with ffn or c), qa after them, moe after qa (front's rest, dead in the experts). Only the FFN's zone shares bytes with a mixer's (late) across a block
+// boundary: an FFN run beside the mixer (experts on a side stream in prompt plans) needs ffn moved past front
+enum LayZ { kZLate, kZGdp, kZFfn, kZC, kZFront, kZFn, kZU, kZQa };
+struct LayMem {
+  void** (*f)(Engine::Bufs&);
+  int Engine::Bufs::*id;
+  size_t row, drow;
+  LayZ z;
+};
+#define LAYM(F, ID, ROW, DROW, Z) \
+  LayMem { [](Engine::Bufs& b) { return reinterpret_cast<void**>(&b.F); }, ID, size_t(ROW), size_t(DROW), Z }
+const LayMem* lay_mem() {
+  using B = Engine::Bufs;
+  constexpr size_t H = kHidden, PR = size_t(kDsaHeads) * kDsaDim, Cd = sizeof(DsaCand);
+  static const LayMem m[] = {  // (zone by zone, in the order they are laid out)
+      LAYM(PART, &B::bPART, PR * 4, PR * 4, kZLate),
+      LAYM(LSE, nullptr, kDsaHeads * 4, kDsaHeads * 4, kZLate),
+      LAYM(PART2, &B::bPART2, 2 * PR * 4, 2 * PR * 4, kZLate),
+      LAYM(LSE2, nullptr, 2 * kDsaHeads * 4, 2 * kDsaHeads * 4, kZLate),
+      LAYM(O, &B::bO, kDsaQ * 2, kDsaQ * 2, kZLate),
+      LAYM(Y, &B::bY, kGdpYN * 2, kGdpYN * 2, kZGdp),
+      LAYM(DB, &B::bDB, kGdpDB * 2, kGdpDB * 2, kZGdp),
+      LAYM(CORE, &B::bCORE, kGdpCore * 2, kGdpCore * 2, kZGdp),
+      LAYM(OQS, &B::bOQS, kGdpOqSlot, kGdpOqSlot, kZGdp),  // (P4861: gdp.q8 → its exchange → gdp.wo, in gdp's run)
+      LAYM(OQ8, &B::bOQ8, kGdpOqRow, kGdpOqRow, kZGdp),
+      LAYM(H1, &B::bH1, kFfnHidR * 2, kFfnHidR * 2, kZFfn),
+      LAYM(F, &B::bF, H * 2, H * 2, kZFfn),
+      LAYM(SF, &B::bSF, kSfJoin * 2, std::max(kSfJoin, kSfUp) * 2, kZFfn),
+      LAYM(RP, &B::bRP, kMoeLatent * 2, 2 * kMoeLatent * 2, kZFfn),
+      LAYM(RN, &B::bRN, kMoeLatent * 2, kMoeLatent * 2, kZFfn),
+      LAYM(RT, &B::bRT, H * 2, H * 2, kZFfn),
+      LAYM(C, &B::bC, H * 2, H * 2, kZC),
+      LAYM(QKV, &B::bQKV, kQkvN * 2, kQkvN * 2, kZFront),
+      LAYM(CAND, &B::bCAND, kDsaLd * Cd, kDsaLd * Cd, kZFront),
+      LAYM(CAND2, &B::bCAND2, 2 * kDsaLd * Cd, 2 * kDsaLd * Cd, kZFront),
+      LAYM(IDX, &B::bIDX, kDsaLd * 4, kDsaLd * 4, kZFront),
+      LAYM(CNT, nullptr, 4, 4, kZFront),
+      LAYM(QN, &B::bQN, H * 2, H * 2, kZFront),
+      LAYM(IQ, &B::bIQ, kIqN * 2, kIqN * 2, kZFront),
+      LAYM(KW, &B::bKW, kIkwN * 2, kIkwN * 2, kZFront),
+      LAYM(Q8, &B::bQ8, kIqN, kIqN, kZFront),
+      LAYM(WQ, &B::bWQ, kIdxHeads * 4, kIdxHeads * 4, kZFront),
+      LAYM(FN, &B::bFN, H * 2, H * 2, kZFn),
+      LAYM(U, &B::bU, H * 2, std::max(H, size_t(kUJoin)) * 2, kZU),
+      LAYM(QA8, &B::bQA8, kQa8Row, kQa8Row, kZQa),
+      LAYM(DBF, &B::bDBF, kDbfN * 2, kDbfN * 2, kZQa),
+  };
+  static_assert(sizeof(m) / sizeof(m[0]) == Engine::kLayN, "model.h kLayN");
+  return m;
+}
+#undef LAYM
+// a decode-kind step's rows at most (kDecMaxRows), with a margin for kernels that touch a row tile past M
+constexpr size_t kDecLayRows = 2 * kDecMaxRows;
+constexpr size_t kLayAlign = size_t(1) << 16;
+size_t lay_up(size_t x) { return (x + kLayAlign - 1) / kLayAlign * kLayAlign; }
+}  // namespace
+
+// P4821: the layout of this step's kind into Bufs and the program's buffers (UL: U's memory under its other name)
+void Engine::use_layout(bool prompt) {
+  if (!arena_) return;
+  // (M5F_ARENA_AB: the patch switched off at run time puts every step on the base set)
+  const int k = arena_ab_ && !patch::on(patch::pf_arena) ? 2 : prompt ? 1 : 0;
+  if (lay_cur_ == k) return;
+  Bufs& b = *b_;
+  const LayMem* m = lay_mem();
+  for (int i = 0; i < kLayN; i++) {
+    *m[i].f(b) = lay_[k][i];
+    if (m[i].id) prog_.set_buf(b.*m[i].id, lay_[k][i]);
+  }
+  prog_.set_buf(b.bUL, b.U);
+  prog_.set_buf(b.bKVP, b.PART);  // (P4836's KVP: PART's first rows under another name)
+  moe_scratch_ext(msc_, moe_ext_[k]);  // (the routed experts' xh / xd / y: the decode set's own when null)
+  lay_cur_ = k;
+}
+
 void Engine::alloc_buffers() {
   b_ = std::make_unique<Bufs>();
   Bufs& b = *b_;
-  const size_t MR = c_.max_rows, LR = c_.logit_rows, H = kHidden, PR = size_t(kDsaHeads) * kDsaDim;
+  const size_t MR = c_.max_rows, LR = c_.logit_rows, H = kHidden;
   auto mk = [this](auto*& p, size_t n) {
     p = dmalloc<std::remove_reference_t<decltype(*p)>>(n);
+    bufmem_.push_back(p);
     buf_bytes_ += std::max<size_t>(n, 1) * sizeof(*p);
   };
-  mk(b.S, MR * kStreams * H), mk(b.E, MR * H), mk(b.A, MR * H), mk(b.C, MR * H), mk(b.FN, MR * H), mk(b.U, MR * H);
-  mk(b.Y, MR * kGdpYN), mk(b.DB, MR * kGdpDB), mk(b.CORE, MR * kGdpCore);
-  mk(b.QKV, MR * kQkvN), mk(b.QN, MR * H), mk(b.IQ, MR * kIqN), mk(b.KW, MR * kIkwN), mk(b.Q8, MR * kIqN);
-  mk(b.WQ, MR * kIdxHeads), mk(b.CAND, MR * kDsaLd), mk(b.CAND2, MR * 2 * kDsaLd), mk(b.IDX, MR * kDsaLd), mk(b.CNT, MR);
-  mk(b.PART, MR * PR), mk(b.LSE, MR * kDsaHeads), mk(b.PART2, MR * 2 * PR), mk(b.LSE2, MR * 2 * kDsaHeads);
-  mk(b.O, MR * kDsaQ);
-  mk(b.H1, MR * kFfnHidR), mk(b.F, MR * H), mk(b.SF, MR * kSfJoin), mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK);
+  mk(b.S, MR * kStreams * H), mk(b.E, MR * H), mk(b.A, MR * H);
+  mk(b.RL, MR * kMoeExperts), mk(b.RID, MR * kMoeTopK);
   mk(b.RLT, MR * kMoeExperts);  // (P4862: two halves of MR rows)
   mk(b.RW, MR * kMoeTopK), mk(b.RWP, MR * kRwp);
-  mk(b.Z, MR * kMoeLatent), mk(b.RP, MR * kMoeLatent), mk(b.RN, MR * kMoeLatent), mk(b.RT, MR * H);
+  mk(b.Z, MR * kMoeLatent);
   mk(b.HN, MR * H), mk(b.HR, LR * H), mk(b.LOGH, LR * kVocabHalf), mk(b.LOG, LR * kVocab);
   HN_ = b.HN, LOG_ = b.LOG;
+  // P4821 pf_arena (read here): the phase buffers' layouts (model.h lay_)
+  const LayMem* m = lay_mem();
+  arena_ = patch::on(patch::pf_arena);
+  // (dev, tests: M5F_ARENA_AB=1 with the patch — the base MR-row set too (lay_[2]): the patch switched off at run time
+  // puts every step on it — the arena and the decode set against the base layout in one load)
+  const bool ab = arena_ab_ = arena_ && std::getenv(PLUS_ENV("ARENA_AB"));
+  const size_t DR = arena_ ? kDecLayRows : MR;
+  auto set = [&](int k, size_t rows, bool dec) {
+    for (int i = 0; i < kLayN; i++) {
+      void* p = nullptr;
+      const size_t n = rows * (dec ? m[i].drow : m[i].row);
+      CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1)));
+      CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1)));
+      bufmem_.push_back(p);
+      buf_bytes_ += n;
+      if (k == 0) dec_lay_bytes_ += n;
+      lay_[k][i] = p;
+    }
+  };
+  set(0, DR, arena_);
+  for (int i = 0; i < kLayN; i++) lay_[1][i] = lay_[2][i] = lay_[0][i];
+  if (ab) set(2, MR, false);
+  if (arena_) {
+    // (each block 128 rows past MR: a kernel's row tile past a step of MR rows stays in its own buffer, as in the base
+    // layout's separate allocations)
+    const size_t R = MR + 128;
+    size_t at[kZQa + 1] = {}, off[kLayN], end = 0;
+    auto zone = [&](int z) {  // (lays zone z's members from at[z])
+      for (int i = 0; i < kLayN; i++)
+        if (m[i].z == z) off[i] = lay_up(at[z]), at[z] = off[i] + R * m[i].row, end = std::max(end, at[z]);
+    };
+    zone(kZLate), zone(kZGdp);
+    at[kZFfn] = at[kZGdp], zone(kZFfn);
+    at[kZC] = at[kZFfn], zone(kZC);
+    at[kZFront] = std::max({at[kZLate], at[kZGdp], at[kZFfn], at[kZC]});
+    at[kZFn] = at[kZFront];
+    zone(kZFront), zone(kZFn);
+    at[kZU] = at[kZFn], zone(kZU);
+    at[kZQa] = at[kZU], zone(kZQa);
+    // the routed experts' xh / xd / y (kernels/moe moe_scratch_ext): live inside the experts call only (kWhole), so
+    // after QA8 / DBF (live across it: ffn.a8 → w1q) over the rest of front (dead there: dsa.attn is before it)
+    size_t xo[3];
+    const size_t xb = moe_scratch_ext_bytes(int(MR), xo), xat = lay_up(at[kZQa]);
+    end = std::max(end, xat + xb);
+    arena_bytes_ = lay_up(end);
+    uint8_t* r = nullptr;
+    CUDA_CHECK(cudaMalloc(&r, arena_bytes_));
+    CUDA_CHECK(cudaMemset(r, 0, arena_bytes_));
+    bufmem_.push_back(r);
+    buf_bytes_ += arena_bytes_;
+    for (int i = 0; i < kLayN; i++) lay_[1][i] = r + off[i];
+    moe_ext_[1] = r + xat;
+    if (ab) {  // (M5F_ARENA_AB: the base layout's own xh / xd / y block, MR rows)
+      void* q = nullptr;
+      CUDA_CHECK(cudaMalloc(&q, xb));
+      bufmem_.push_back(q);
+      buf_bytes_ += xb;
+      moe_ext_[2] = q;
+    }
+  }
+  for (int i = 0; i < kLayN; i++) *m[i].f(b) = lay_[1][i];  // (build_program registers the prompt layout's)
+  lay_cur_ = 1;
+  if (arena_) moe_scratch_ext(msc_, moe_ext_[1]);
   // the step's inputs: the decode-size row arrays first (a graph step copies one prefix), then the prefill-size ones
   const size_t S = c_.slots, D = kDecMaxRows;
   si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, S * sizeof(DsaSeq), S * 4, LR * 4, kGdpLayers * S * sizeof(void*),
@@ -360,8 +525,14 @@ void Engine::alloc_buffers() {
   d_grec_ = reinterpret_cast<GdpRec**>(si_.at(8));
   d_ldseq_ = reinterpret_cast<DsaSeq*>(si_.at(9));
   d_lss_ = reinterpret_cast<int*>(si_.at(10));
-  qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
-             buf_bytes_ / double(1 << 30), MR, LR);
+  if (arena_)
+    qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows; P4821 pf_arena: prompt steps' phase "
+               "buffers %.2f GiB in one arena, decode-kind steps' %.3f GiB at %zu rows%s)", c_.rank,
+               buf_bytes_ / double(1 << 30), MR, LR, arena_bytes_ / double(1 << 30), dec_lay_bytes_ / double(1 << 30),
+               DR, ab ? " — M5F_ARENA_AB: + the base set" : "");
+  else
+    qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
+               buf_bytes_ / double(1 << 30), MR, LR);
 }
 
 DsaKv Engine::dsa_kv(int l) const { return kv_.at(l); }
@@ -378,6 +549,16 @@ bool Engine::has_drafter() const {
 
 // P4870 moe_lat_mix's plan-time part (layer.cc: o.weights; the step adds !prefill_): it needs P4670's SF re-type and
 // P4860's DSA wo gather
+int Engine::inproj_ctas(int L, int M) const {
+  const BlockW& B = W_.blocks[L];
+  // (≤ 32 rows: the group's one fitq_linear_n — fk_k ≤ 16, gemm_n2 17 … 32 — bitwise under the cap, common
+  // test_fitq_cap.py; above, without dk64, the members' own calls: no cap)
+  if (prefill_ || M > 32 || !lat_mix_ || !patch::on(patch::moe_lat_side) || B.ffn != 'm' || B.dsa) return 0;
+  return patch::on(patch::inproj_cap) ? 48 : 0;  // (one CTA an SM)
+}
+bool Engine::route_side_at(int M) const {
+  return patch::on(patch::moe_route_side) || (patch::on(patch::side_split) && M > kSideSplit);
+}
 bool Engine::lat_mix_on() const {
   // (P4949: its experts joined before ar.mix — the mixer's all-reduce there needs P4931; off: no P4930 steps)
   return lat_ok_ && patch::on(patch::moe_lat_mix) && patch::on(patch::moe_join) && patch::on(patch::dsa_wsplit) &&
@@ -534,7 +715,9 @@ bool Engine::rs_alloc() {
   if (rs_stage_) return true;
   if (rs_tried_ || !rs_ok_) return false;
   rs_tried_ = true;
-  const size_t bytes = size_t(kDsaLayers) * kRsStageRows * kDsaRow;
+  // (P4872 dsa_rs_long, read here: the stages of positions to kRsMaxPosHi — 792 MiB)
+  const int srows = patch::on(patch::dsa_rs_long) ? kRsStageRowsHi : kRsStageRows;
+  const size_t bytes = size_t(kDsaLayers) * srows * kDsaRow;
   void* p = nullptr;
   if (cudaMalloc(&p, bytes) != cudaSuccess) (void)cudaGetLastError(), p = nullptr;
   const auto ok = all_ranks(*comm_, p ? 1.f : 0.f, s_);
@@ -544,9 +727,13 @@ bool Engine::rs_alloc() {
                c_.rank, bytes / double(1 << 20));
     return false;
   }
-  rs_stage_ = static_cast<uint8_t*>(p);
-  qlog::info("model", "rank %d · P4820 dsa_rsplit stages %.0f MiB", c_.rank, bytes / double(1 << 20));
+  rs_stage_ = static_cast<uint8_t*>(p), rs_stage_rows_ = srows;
+  qlog::info("model", "rank %d · P4820 dsa_rsplit stages %.0f MiB (positions below %d)", c_.rank,
+             bytes / double(1 << 20), 2 * srows);
   return true;
+}
+int Engine::rs_lim() const {
+  return patch::on(patch::dsa_rs_long) && rs_stage_rows_ == kRsStageRowsHi ? kRsMaxPosHi : kRsMaxPos;
 }
 // dsa.ctx's collective: the peer's rows of positions [rs_from_, rs_p0_) of slot rs_slot_ (whole 512-position page
 // pairs: local pages a … e − 1) → layer di's stage at their local index. One row all-gather of 256-row pages, this
@@ -568,17 +755,85 @@ int Engine::rs_gather(int di, bool async, cudaStream_t s) {
   return -1;
 }
 
+// ---- P1448 dsa_fk (model.h; layer.cc dsa.kctx / kstore / sel / merge) ------------------------------------------------
+// The key stages, [kDsaLayers][kRsMaxPos / 64] blocks of 8448 B (Flash 198 MiB), and the lanes' own-part views: made at
+// init with the patch on (before the server's pool), else at the first such step — on every rank or on none
+bool Engine::fk_alloc() {
+  if (fk_ready_) return true;
+  if (fk_tried_ || !rs_ok_) return false;
+  fk_tried_ = true;
+  const size_t bytes = size_t(kDsaLayers) * kFkBlocks * kFkBlockBytes;
+  // P4913 fk_in_rs (read here): the key stages in the upper half of each layer's P4872 stage (rows kRsStageRows …
+  // kRsStageRowsHi − 1 of a layer: 33 MiB, the key stage 16.5) — no block of their own (M5F_FK_AB: theirs too, the patch
+  // at run time picks one)
+  static_assert(size_t(kFkBlocks) * kFkBlockBytes <= size_t(kRsStageRowsHi - kRsStageRows) * kDsaRow, "P4913: key stage fits");
+  const bool share = patch::on(patch::fk_in_rs) && rs_stage_ && rs_stage_rows_ == kRsStageRowsHi;
+  const bool ab = share && std::getenv(PLUS_ENV("FK_AB")) != nullptr;
+  void* p = nullptr;
+  void* q = nullptr;
+  bool got = true;
+  if (!share || ab) {
+    if (cudaMalloc(&p, bytes) != cudaSuccess) (void)cudaGetLastError(), p = nullptr, got = false;
+  }
+  if (got && cudaMalloc(&q, kMaxLanes * sizeof(DsaSeq)) != cudaSuccess) (void)cudaGetLastError(), q = nullptr, got = false;
+  const auto ok = all_ranks(*comm_, got ? 1.f : 0.f, s_);
+  if (!(ok[0] > 0.f && ok[1] > 0.f)) {
+    if (p) cudaFree(p);
+    if (q) cudaFree(q);
+    qlog::warn("model", "rank %d · P1448 dsa_fk: no room for its key stages (%.0f MiB) — the threshold exchange stays",
+               c_.rank, bytes / double(1 << 20));
+    return false;
+  }
+  fk_own_ = static_cast<uint8_t*>(p), d_fkseq_ = static_cast<DsaSeq*>(q);
+  fk_shared_ = share, fk_ab_ = ab, fk_in_ = share, fk_ready_ = true;
+  if (share)
+    qlog::info("model", "rank %d · P1448 dsa_fk key stages %.0f MiB inside P4820's stages (P4913 fk_in_rs)%s", c_.rank,
+               bytes / double(1 << 20), ab ? " — M5F_FK_AB: their own block too" : "");
+  else
+    qlog::info("model", "rank %d · P1448 dsa_fk key stages %.0f MiB", c_.rank, bytes / double(1 << 20));
+  return true;
+}
+// dsa.kctx's collective: both ranks' index keys of slot rs_slot_, 512-position page pairs from fk_from_ through the
+// step's start (local pages a … e − 1) → layer di's stage in token order: one row all-gather, a row = a local page
+// (4 blocks, 33,792 B) landing at global page 2 · lp + rank (this rank's own copied too). A pair past the step's start
+// holds this step's tokens too: dsa.kstore writes them after it (ordered: both write KST)
+int Engine::fk_gather(int di, bool async, cudaStream_t s) {
+  const int a = fk_from_ / 512, e = (rs_p0_ + 511) / 512;
+  if (e <= a) return -1;
+  const DsaKeys& k = keys_.at(di);
+  const long long w = 4LL * kFkBlockBytes;
+  const uint8_t* own = k.keys + (size_t(rs_slot_) * k.slot_blocks + size_t(a) * 4) * kFkBlockBytes;
+  uint8_t* st = fk_keys(di).keys + size_t(2 * a) * w;
+  const AgPiece pc{own, st, w, 2 * w, 0, w, int(w)};
+  if (async) return comm_->all_gather_rows_async(&pc, 1, e - a, s);
+  comm_->all_gather_rows(&pc, 1, e - a, s);
+  return -1;
+}
+
 void Engine::run_step() {
   const int M = M_, B = B_;
-  // P4820 dsa_rsplit: a one-sequence prompt step's rows below kRsMaxPos take the DSA row split (a prefill rule: chosen
-  // by the step kind and each row's position, never by M — a row's bits whatever chunk it falls in)
+  use_layout(prefill_);  // (P4821: the arena's layout for prompt steps, the decode set for decode-kind ones)
+  if (fk_ready_) {  // P4913: the form this step uses (M5F_FK_AB: the patch at run time) — a switch drops both held ranges
+    const bool in = fk_shared_ && (!fk_ab_ || patch::on(patch::fk_in_rs));
+    if (in != fk_in_) fk_have_slot_ = -1, rs_have_ = std::min<long>(rs_have_, kRsMaxPos), fk_in_ = in;
+  }
+  // P4820 dsa_rsplit: a one-sequence prompt step's rows below kRsMaxPos (P4872 dsa_rs_long: kRsMaxPosHi) take the DSA
+  // row split (a prefill rule: chosen by the step kind and each row's position, never by M — a row's bits whatever
+  // chunk it falls in)
   rs_on_ = false;
-  if (prefill_ && B == 1 && pos_[0] < kRsMaxPos && patch::on(patch::dsa_rsplit) && rs_alloc()) {
+  if (prefill_ && B == 1 && patch::on(patch::dsa_rsplit) && rs_alloc() && pos_[0] < rs_lim()) {
     const int sl = slot_[0];
     rs_on_ = true, rs_slot_ = sl, rs_p0_ = pos_[0];
-    rs_split_ = int(std::min<long>(M, kRsMaxPos - pos_[0]));
+    rs_split_ = int(std::min<long>(M, rs_lim() - pos_[0]));
     rs_from_ = rs_have_slot_ == sl && rs_have_gen_ == kv_gen_[sl] ? int(std::min<long>(rs_have_, pos_[0])) : 0;
     rs_have_slot_ = -1;  // (the stages as this step leaves them: set after it)
+  }
+  // P4836 dsa_qp: its plan form only in a step whose rows are all in the row split (a row past it attends by the
+  // position split: every row on both ranks) — the gates the plans read (keyed by the patch state), set every step
+  {
+    const bool qp = patch::on(patch::dsa_qp) && rs_on_ && rs_split_ == M;
+    patch::set(patch::dsa_qp_step, qp);
+    patch::set(patch::dsa_qkv_sp, qp || patch::on(patch::sp_dsa_qkv));
   }
   // the scheduling: decode path (graph parts, prefetch), prefill lanes, else the eager table
   enum { kEager, kDec, kLanes } mode = kEager;
@@ -598,15 +853,29 @@ void Engine::run_step() {
       if (pm.l2pf) prog_.l2().configure(std::getenv(PLUS_ENV("L2PF")));
       // the async pass (core/program PMode::async): the collectives whose PColl::async holds (P4932 / P4933) take tickets
       pm.async = true;
-      pm.sides = patch::on(patch::moe_route_side) || patch::on(patch::dsa_idx_side) ||
+      pm.sides = route_side_at(M) || patch::on(patch::dsa_idx_side) ||
                  patch::on(patch::shared_side) || patch::on(patch::moe_mix_side) ||
                  patch::on(patch::moe_lat_side);  // (P4681 / P4682 / P4683's side ops;
       // each op's own gate keeps it on main when its patch is off)
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (prefill_ && B == 1 && M >= 1024 && !nv_ && patch::on(patch::pf_lanes)) {
       const char* e = std::getenv(PLUS_ENV("PF_LANES"));
-      const int want = std::clamp(e && *e ? std::atoi(e) : 4, 2, kMaxLanes);
+      // P4822 pf_lanes_2k: a prompt step of more than 4 lanes of kLaneFit rows in lanes of kLaneFit (16,384 rows: 8
+      // lanes, as an 8,192-row step's 4) — 4 otherwise; M5F_PF_LANES (dev) over both
+      const int dflt = patch::on(patch::pf_lanes_2k) ? std::max(4, M / kLaneFit) : 4;
+      const int want = std::clamp(e && *e ? std::atoi(e) : dflt, 2, kMaxLanes);
       lanes_.plan(M, want, 128);
+      // P4981 pf_lane_fit: a step past want lanes of kLaneFit rows (a prompt's LAST step of 8,192 + 1 … 64 rows) in
+      // lanes of ⌊M / want⌋ rows rounded down to 128, the last lane the rest — 2048 / 2048 / 2048 / 2080 at 8,224 rows,
+      // not the plan's 2176 / 2176 / 2176 / 1696 (a 17th row tile in three lanes, 8.5 tiles in their SP halves, and
+      // the last lane under kernels/fitq's A8 decode cache floor kCacheRows 2048: its GEMMs uncached) — the fewest row
+      // tiles, every lane cached; the boundaries on the GDP grid, the calls move only: same bits
+      if (patch::on(patch::pf_lane_fit) && M > want * kLaneFit) {
+        const int a = M / want / 128 * 128;
+        lanes_.b.clear();
+        for (int k = 0; k < want; k++) lanes_.b.push_back(k * a);
+        lanes_.b.push_back(M);
+      }
       // P261 with an odd M: the last lane's rows are odd — Lanes::odd_last, rank 1's SP part running one scratch row
       // past the step (row M < max_rows of every activation buffer: computed from whatever is there, never read; the
       // wres boundaries' own halves already ran that way — Lanes::part) — Qwen3.8 / ERNIE's form, the same calls per
@@ -624,11 +893,50 @@ void Engine::run_step() {
         if (lanes_.n() > kMaxLanes) lanes_.clear();
         else if (sp && !lanes_.even()) sp = false, lanes_.odd_last = false;
       }
+      // P4827 / P4828 with P261: a lane of ≤ 64 rows (kernels/fitq's decode-kernel calls: no A8 prompt GEMM — e.g. a
+      // 32-row lane P4820's cut leaves at position 131,072) cannot take the given operand, and an SP plan gathers only
+      // the operand there, not the bf16 read (A / FN) the base's calls need: such a step runs its lanes without SP
+      // (both ranks hold every row's A / FN; gdp.inq / sh.w1q / dense.w1q take the base's calls in that lane) — the
+      // same calls per row: same bits. Both ranks plan the same lanes, so both take it
+      if (sp && (patch::on(patch::pf_gdp_a8) || patch::on(patch::pf_ffn_a8)))
+        for (int k = 0; k < lanes_.n(); k++)
+          if (lanes_.rows(k) <= kPfOpMinRows) {
+            sp = false, lanes_.odd_last = false;
+            break;
+          }
       if (lanes_.n() >= 2)  // (P261: the SP ops are layer.cc's kSpOps)
         mode = kLanes, pm.lanes = &lanes_, pm.sp = sp;
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
+  // P4861 gdp_owo: its plan form (gdp.q8's exchange, gdp.wo row-owned) only in a lanes plan with SP and the whole wo
+  // loaded — the gate the plans read (keyed by the patch state), set every step
+  // (its gdp.wo is row-owned: each rank calls it on its SP part of a lane, ⌈rows / 2⌉ or ⌊rows / 2⌋ rows — kernels/fitq's
+  // operand call takes only prompt-size calls, M > kPfOpMinRows: a lane of ≤ 129 rows, e.g. 1,640 rows in lanes
+  // 512 / 512 / 512 / 104, a part of 52 — would stop the engine. Such a step takes the base gdp.wo, as an eager step)
+  bool owo_fit = true;
+  if (rwp_step_)
+    for (int k = 0; k < lanes_.n(); k++)
+      if (lanes_.rows(k) / 2 <= kPfOpMinRows) owo_fit = false;
+  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && rwp_step_ && owo_loaded_ && owo_fit);
+  // P1448 dsa_fk: a P4836 step run in lanes with SP (its rows the lanes' parts) — the stage from fk_from_
+  fk_on_ = false;
+  // (its key stages hold positions below kRsMaxPos: a P4872 step reaching past them takes the threshold exchange — the
+  // same list)
+  if (patch::on(patch::dsa_qp_step) && patch::on(patch::dsa_fk) && mode == kLanes && rwp_step_ &&
+      long(pos_[0]) + M <= kRsMaxPos && fk_alloc()) {
+    const int sl = slot_[0];
+    fk_on_ = true;
+    fk_from_ = fk_have_slot_ == sl && fk_have_gen_ == kv_gen_[sl] ? int(std::min<long>(fk_have_, pos_[0])) : 0;
+    fk_have_slot_ = -1;  // (the stages as this step leaves them: set after it)
+    fkseq_.clear();
+    for (int k = 0; k < lanes_.n(); k++) {  // (rs_rows' part of lane k: its first ⌈rows / 2⌉ on rank 0, the rest on 1)
+      const int o = lanes_.off(k), n = lanes_.rows(k), h = (n + 1) / 2;
+      const int ra = o + c_.rank * h, rn = std::max(0, std::min(h, n - c_.rank * h));
+      fkseq_.push_back(DsaSeq{sl, pos_[rn > 0 ? ra : o], 0, rn});
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_fkseq_, fkseq_.data(), fkseq_.size() * sizeof(DsaSeq), cudaMemcpyHostToDevice, s_));
+  }
   rx_late_ = mode == kDec && patch::on(patch::moe_rx_async) && !lat_mix_on();  // (P4932: layer.cc's moved moe.route)
   // lane sub-steps (one sequence)
   ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
@@ -689,7 +997,7 @@ void Engine::run_step() {
   // P4937: the experts' partial into SF's tail needs P4670, its join at ar.ffn P4931 (the FFN's all-reduce there);
   // P4681 has its own routing side ops, P4930 its own experts' place
   mx_ = !prefill_ && patch::on(patch::moe_mix_side) && patch::on(patch::moe_join) && patch::on(patch::ar_wres) &&
-        !patch::on(patch::moe_route_side) && !lat_mix_;
+        !route_side_at(M) && !lat_mix_;
   if (mx_) rx_late_ = false;  // (P4932's moved route: the experts read its output)
   // P4670: SF's rows as its all-reduce moves them this step (the shared output alone, or shared ‖ latent partial;
   // P4870: shared ‖ the up) · P4870: the GDP + MoE blocks' U (UL: mixer output ‖ the experts' latent partial)
@@ -706,6 +1014,10 @@ void Engine::run_step() {
   }
   prof_hooks(2, !prefill_ && verify_);
   if (rs_on_) rs_have_slot_ = rs_slot_, rs_have_gen_ = kv_gen_[rs_slot_], rs_have_ = rs_p0_ + rs_split_;
+  if (fk_on_) fk_have_slot_ = rs_slot_, fk_have_gen_ = kv_gen_[rs_slot_], fk_have_ = rs_p0_ + M;
+  // P4913: a row-split step that wrote its stage's upper half (rows past position 131,072) overwrote the key stages
+  // there — the next P1448 step fetches them from 0 (a P1448 step's rows end by 131,072: rs_have_ stays below it)
+  if (fk_in_ && rs_on_ && long(rs_p0_) + rs_split_ > kRsMaxPos) fk_have_slot_ = -1;
   const auto c = prog_.count(P);
   char b[256];
   std::snprintf(b, sizeof b, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,

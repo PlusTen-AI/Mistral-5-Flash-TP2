@@ -133,5 +133,9 @@ void gdp_verify(const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* sta
 // Apply pending rows without a new verify (all layers in one launch): pair p = l·B + b advances *states[p] by the first
 // n[b] rows of *recs[p]. states, recs [L·B], n [B] device; n[b] ≤ 0: unchanged.
 void gdp_commit(GdpState* const* states, GdpRec* const* recs, const int* n, int L, int B, cudaStream_t s);
+// tests (test_delta.py): the log decay g of n values (decay input x, dt_bias / A of head i % H) — the decode policy's
+// (l1p: P4868's log1p softplus, GdpPolicyDec) or the prefill's (GdpPolicy) delta::softplus_g_lb
+void gdp_test_log_decay(const float* x, const float* dtb, const float* A, int n, int H, bool l1p, float* g,
+                        cudaStream_t s);
 
 }  // namespace PLUS_NS

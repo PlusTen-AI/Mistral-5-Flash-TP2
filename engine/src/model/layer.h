@@ -12,6 +12,13 @@ constexpr int kUJoin = kHidden + kMoeLatent;
 constexpr int kSfUp = 2 * kHidden;
 constexpr int kRwp = 96;                        // RWP's row (bytes): ids at 0, weights at 48
 constexpr int kFfnHidR = kDenseHidden / 2;      // H1's row: the dense w1 output (the rank's 11264; the shared one 3584)
+// P4827 pf_gdp_a8: a GDP block's mixer read as the GDP input group's A8 operand (common fitq_dense.h FitqOp8: [a 5632
+// int8][s 44 fp32][S fp32], 5,812 → 5,824 B a row) and [w_decay ‖ w_beta] of both ranks' heads [2][80] (rank r's at 80·r)
+constexpr int kQa8Row = (kHidden + 4 * (kHidden / 128) + 4 + 15) / 16 * 16;
+constexpr int kDbfN = 2 * kGdpDB;
+// P4827 / P4828: a call of at most this many rows takes kernels/fitq's decode kernel (fitq_impl.cuh kDecMaxM) — no A8
+// prompt GEMM, so no given operand: model.cc runs a lanes step holding such a lane without SP
+constexpr int kPfOpMinRows = 64;
 
 // [max_rows][…] each (row bytes in the comments); taps-only buffers are made at the first set_taps.
 struct Engine::Bufs {
@@ -25,6 +32,12 @@ struct Engine::Bufs {
   bf16* Y;               // q | k | v | z [15360] (kernels/gdp kGdpYN: the four EXL3 outputs) 30 KiB
   bf16* DB;              // decay | β [80] (the bf16 [w_decay ‖ w_beta])
   bf16* CORE;            // the gated-norm output [1280] (this rank's 20 heads)
+  uint8_t* QA8 = nullptr;  // P4827 (prompt steps): A's rows as the GDP input group's A8 operand (kQa8Row bytes)
+  bf16* DBF = nullptr;     // P4827 (prompt steps): decay | β of both ranks' heads [2][80]
+  // P4861 gdp_owo (prompt lanes): CORE's A8 slot of this rank's heads (kernels/glue kGdpOqSlot) · both ranks' slots of
+  // the own SP rows after the exchange, then (gdp_oq8_join, in place) the whole wo's operand (kGdpOqRow)
+  uint8_t* OQS = nullptr;
+  uint8_t* OQ8 = nullptr;
   // DSA
   bf16* QKV;             // q 8192 | k 256 | v 256
   bf16* QN;              // the indexer query's LayerNorm₅₆₃₂ 11 KiB
@@ -67,6 +80,11 @@ struct Engine::Bufs {
   // names only (no memory of their own): the side experts' latent partial — P4937's in SF's tail (SFT), P4949's in U's
   // tail / RP's slot (LAT); only those experts and the collectives that carry the partial name them
   int bSFT, bLAT;
+  // P4836 dsa_qp: the step's packed KV rows [rows][528] in PART's bytes (a row-split step writes no partials)
+  int bKVP;
+  int bKST;  // P1448 dsa_fk: a DSA layer's key stage (both ranks' index keys in token order: model.h fk_keys)
+  int bQA8 = -1, bDBF = -1;  // P4827
+  int bOQS = -1, bOQ8 = -1;  // P4861
 };
 
 }  // namespace PLUS_NS

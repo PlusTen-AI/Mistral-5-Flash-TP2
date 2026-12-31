@@ -34,9 +34,15 @@
 //                 (m5f.py act32 on the fp32 g; Mistral 5 Nano's lat_a8.cuh CRelu2Fi<16>, copied here)
 //            xd = fp16(H128(h · suh2[e]) · 2^-3.5)                                              [n_e]
 //            d  = H128(xd @ W2'[e]) · 2^-3.5 · svh2[e]                       fp32, this rank's partial  [1536]
-//   combine  out[t] = fma chain of w_k · d_k over the row's slots k = 0 … 9 in slot order from 0 (fp32; FlashInfer's
+//   y        P4845 moe_y_bf16 (Flash default): y_k = bf16(d_k) — FlashInfer 0.7.6.post1's GEMM2 output, out_dtype bf16,
+//            unweighted (fused_moe.py _intermediate_c_dtype; the fork passes alpha 1); off: y_k = d_k (fp32)
+//   combine  out[t] = fma chain of w_k · y_k over the row's slots k = 0 … 9 in slot order (fp32; FlashInfer's
 //            finalize applies the routing weight after GEMM2 — not on the input as DSV4.1; its atomics replaced by the
-//            fixed slot order, Mistral 5 Nano's k_combine); stored bf16 (one rounding) or fp32
+//            fixed slot order, Mistral 5 Nano's k_combine); P4845: FlashInfer's deterministic finalize (blackwell/
+//            moe_finalize.py moe_unpermute) — slot 0 __fmul_rn(w_0, y_0), then __fmaf_rn in slot order (a skipped slot 0:
+//            +0 for the next fma); off: the fma chain from +0. Stored bf16 (one rounding) or fp32. The same form at
+//            every M (decode, verify, draft, prompt chunk: batch invariance — official switches its finalize at 1024
+//            tokens on SM103, atomics otherwise; results/runs/2026-12-31-m5f-ydtype)
 //   norm     vLLM's unfused rms_norm, two roundings: v = Σ x² (fp32: a lane's fma chain, then the xor tree 16 … 1) / 1536,
 //            s = rsqrtf(v + 1e-5), out = bf16(bf16(x · s) · w) (Mistral 5 Nano's at 768)
 // Every (pair, 16×16 output tile) is one MMA chain: acc = 0; for k tiles ascending: acc = mma(A_k, B_k, acc) — the same in
@@ -107,12 +113,19 @@ size_t moe_expert_bytes(const MoeExperts* E);  // device bytes of the layer (pac
 void moe_free(MoeExperts* E);
 
 // ---- scratch for M ≤ max_rows (one per engine, calls stream-ordered; reserved at start) ----------------------------
-// members / plan [P = 10 M], y fp32 [P][1536] by pair (61,440 B a row), xh fp16 [X][1536] + xd fp16 [X][3584] (rows
+// members / plan [P = 10 M], y [P][1536] by pair — bf16 when P4845 moe_y_bf16 is on at the making (30,720 B a row; a
+// call with it off over such a scratch fails), else fp32 (61,440 B; either form at a call) —, xh fp16 [X][1536] + xd fp16 [X][3584] (rows
 // at the widest n_e's stride whatever the layer's widths) with
 // X = max(10 · min(M, 128), min(10 M, 8192)) members: 8192 rows ≈ 0.59 GB, 128 rows ≈ 21 MB
 struct MoeScratch;
 size_t moe_scratch_bytes(int max_rows);
-MoeScratch* moe_scratch(int max_rows);
+// ext (model.cc P4821 pf_arena): the scratch's own xh / xd / y only at a decode-kind call's size (kMoeDecMax rows);
+// moe_scratch_ext(s, base) puts them in base (moe_scratch_ext_bytes(max_rows, off): its bytes, xh / xd / y at off[0 … 2])
+// for the prompt calls that follow, moe_scratch_ext(s, nullptr) back on the own ones (the same kernels and bytes:
+// addresses only)
+MoeScratch* moe_scratch(int max_rows, bool ext = false);
+size_t moe_scratch_ext_bytes(int max_rows, size_t* off);
+void moe_scratch_ext(MoeScratch* s, void* base);
 void moe_scratch_free(MoeScratch* s);
 
 // ---- calls ---------------------------------------------------------------------------------------------------------
@@ -188,15 +201,16 @@ size_t moe_hidden_sum(const MoeExperts* E);  // Σ n over the 512 (svh1 / suh2 l
 // ascending inside), items int4 [info[0]] (expert, first member, count, 0), info [4] (items, used experts, members, 0),
 // xh fp16 [xr][1536] / xd fp16 [xr][3584] (the last range's members m − m0; a dec call: every member, m0 = 0; a
 // member's first n_e of its xd row written),
-// y fp32 [P][1536] by pair
+// y [P][1536] by pair: bf16 when ybf (P4845's form of the last call), else fp32
 struct MoeView {
   const int* members;
   const int4* items;
   const int* info;
   const half* xh;
   const half* xd;
-  const float* y;
+  const void* y;
   int xr;  // xh / xd rows
+  bool ybf;
 };
 MoeView moe_view(const MoeScratch* s);
 void moe_scratch_poison(MoeScratch* s, cudaStream_t st);  // xh, xd, y ← 0xff bytes (NaN): a skipped store shows

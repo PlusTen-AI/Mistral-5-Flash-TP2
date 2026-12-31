@@ -2,6 +2,18 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.21 — 2026-12-30
+- drafter: the MTP layer's linears in MXFP8 from the pack's BF16 (P3271, on): more drafts accepted at every depth (+3–10 % tokens a round), 1 stream prose 17.54 → 16.65 ms a token, 4 streams 39.64 → 37.76; KV unchanged, +89 MB a rank.
+- 4 streams: above 8 rows a verify step's MoE routing runs beside the mixer and the shared expert's first linear on the main stream (P4999, ≤ 8 rows as before): −0.5 ms a 4-stream verify (~0.5 %), 1 stream unchanged, bitwise.
+- numerics: computed as Mistral's serving code computes them — the routed experts' outputs in bf16 with FlashInfer's finalize order (P4845), the attention's 1/l as FlashMLA's fast-math build (P4867), the attention output projection rounded per rank's 16 heads as the fork's TP2 o_proj (P4866), the DeltaProduct decode decay by torch's softplus (P4868); the prefill gate passed, golden regenerated.
+- prompts: 12,288-row prompt steps in lanes of 2,048 (P4821 one buffer arena, P4822), query-parallel sparse attention with every index key on both ranks (P4836, P1448, P4839, P1447), int8 operands sent between the ranks instead of 16-bit rows (P4827, P4828), each rank's own rows through the whole DeltaProduct output (P4861), the row split to position 262,144 (P4872), new prompt expert kernels (P4843 / P4844), faster int8 prompt GEMMs (P1427, P1442, common gemm8r_k epilogue), the router in one call (P4825): an 8,192-token chunk at position 0 2,730 → 2,262 ms; a cold 128K prompt 2,831 → 3,503 tok/s served, 256K 3,298 tok/s.
+- memory: the KV pool ≈ 2.0M tokens a pair (was ≈ 2.2M: the 12K step buffers, the longer row-split stages and P4861's weights; P4913 puts the key stages inside the row-split stages, −198 MiB a rank, and the draft factor keeps only its NVFP4 copy, −64 MiB).
+- decode: rank 1 reads the command link itself and spins 20 ms after each call (common `server.link_spin_ms`, on here): rank 0's wait at a round's first collective 1 stream 0.92 → 0.16 ms, 4 streams 1.53 → 0.02 ms; the GDP input at ≤ 32 rows by column stripes beside the experts (P4984): −0.7 ms a 4-stream verify, bitwise.
+- first token: long prompts tokenized in parallel pieces, the same ids (a 128K-token prompt 165 → 28 ms).
+- common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
+- common: `serve.local.toml` `[patches]` now reach the engine (they were read but not passed on; `XX_PATCHES` was the only way).
+- common: `bench_lite` sizes each prompt to the exact token count (an "8K" prompt was about 10.6K before).
+
 ## 1.0.20 — 2026-12-30
 - prompts: decode-only ops no longer pull a gather into prompt steps (common POp::prompt_none): 8K 2,950 → 2,840 ms, 128K 45.9 → 44.7 s; a cold prompt's last piece runs as one step with its checkpoints inside (−~125 ms a cold prompt), bitwise.
 - first token: a request's first draft round verifies at most one draft (P3264); bursts read in one step; a restored request's first round runs first (server.first_round_first): x1 resent 76 → 52 ms, x2 276 → 234, x4 mean 182 → 162.

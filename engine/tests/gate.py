@@ -38,7 +38,8 @@ After the passes (the prefill-rule patches back at their start), with the drafte
   not a rise, n_on − max(n_floor, n_ref). The floor is the off arm — but when a switched-on patch changes the reference
   with it (pf_rule.REF_CHANGE: the official arithmetic, the dump made in that form) the last verified gate of the engine
   against its own reference, per prompt (pf_rule.ref_floor, gate_floor.json); every line says which) · off · on ·
-  as-is. With no prefill-rule patch (pf_rule.PF_RULE empty) every mode is one as-is pass.
+  as-is. With no prefill-rule patch (pf_rule.PF_RULE empty) every mode is one as-is pass. --ab NAMES: the same arms
+  over these patches instead (an every-M numerics patch, e.g. P4845 moe_y_bf16: decode and prompt both switched).
 The engine binding's taps (S3): E.set_taps(rows) before a step, E.taps() after it → dict {dump key: tensor [rows, …]}
 (the reference's key names; a key the engine does not tap is skipped, a key it taps is compared).
 The rank that finds the dumps compares and writes <ref>/gate-<name><tag>.txt (the other needs prompts.json only)."""
@@ -68,8 +69,13 @@ ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--pf", choices=["both", "off", "on", "as-is"], default="both")
 ap.add_argument("--pf-only", default="", help="--pf switches only these prefill-rule patches (comma-separated; the "
                 "others stay as they start — e.g. a new one against the defaults: its off arm is the floor)")
+ap.add_argument("--ab", default="", help="--pf switches these patches instead of the prefill-rule ones (comma-separated): "
+                "a numerics patch of every M (e.g. P4845 moe_y_bf16) judged as a prefill rule — its off arm the floor "
+                "(start the engine with it off where its scratch is sized by it)")
 ap.add_argument("--chunk", type=int, default=8192, help="A: prefill rows a step for prompts over 4096 tokens")
 ap.add_argument("--tag", default="", help="suffix of the summary files")
+ap.add_argument("--no-taps", action="store_true", help="A: logits only, no taps — the prompt steps then run the lanes "
+                "plan as served (a taps step runs the eager table), e.g. a lanes-only form (P4861 gdp_owo)")
 ap.add_argument("--no-draft", action="store_true", help="no drafter at init: D without drafts, no C")
 ap.add_argument("--only-d", action="store_true", help="D alone (the passes A, B, G and C skipped: measured before)")
 ap.add_argument("--only-cd", action="store_true", help="C and D alone (the passes A, B and G skipped: a drafter-only "
@@ -86,6 +92,10 @@ if a.pf_only:
     if bad:
         raise SystemExit(f"[gate] --pf-only: not prefill-rule patches: {bad}")
     PF = a.pf_only.split(",")
+if a.ab:
+    if a.pf_only:
+        raise SystemExit("[gate] --ab and --pf-only: one or the other")
+    PF = a.ab.split(",")
 ONE = 4096
 BLOCKS = 52  # Flash: GDP 40 + DSA 12 (MoE 36, dense 4: blocks 0, 1, 50, 51)
 TAPS = ("mix.in", "mix.out", "ffn.in", "ffn.out", "res", "moe.c", "moe.lat", "moe.routed", "moe.shared", "gdp.o",
@@ -204,11 +214,12 @@ def read_A(ids, sel):
     t = time.time()
     for c0, c1 in steps_of(T):
         rows = rows_in(sel, c0, c1)
-        E.set_taps(rows)
+        E.set_taps([] if a.no_taps else rows)
         lg = E.step(iface.LAST, ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], False, rows)
         if rows:
             lgs.append(lg)
-            tps.append(E.taps())
+            if not a.no_taps:
+                tps.append(E.taps())
     torch.cuda.synchronize()
     dt = time.time() - t
     E.set_taps([])

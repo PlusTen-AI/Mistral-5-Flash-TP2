@@ -19,7 +19,8 @@ shards' headers (a header-only copy is enough: 8-byte length + JSON, the data cu
      MTP layer and the vision tower) printed per rank
   f  the drafter sidecar (tools/drafter_nvfp4.py, module doc "Drafter sidecar" of the table): a temporary folder of
      links to the same headers + a header-only sidecar written here (the tool's key set and shapes) + drafter.json → every
-     row not of the drafter identical to the plain table's; the 10 BF16 MTP linears replaced by their NVFP4 rows (U8 /
+     row not of the drafter identical to the plain table's; each replaced BF16 record kept as <key>.bf16 (P3271: its
+     place, dtype and split, block mtp_bf16, load bf16); the 10 BF16 MTP linears replaced by their NVFP4 rows (U8 /
      F8_E4M3 / F32, load e2m1 / e4m3 / f32) with the BF16 record's split (mtp_linear d1, shared w1 d0 / w2 d1, the rest
      rep; weight_scale_2 rep), output_draft d0 (131,072 rows a rank); rank shapes; per-rank bytes of the drafter rows
      against the BF16 records they replace"""
@@ -235,7 +236,13 @@ with tempfile.TemporaryDirectory() as td:
 print("[f]", dnote.split(" · ")[-1])
 D_ = {r["name"]: r for r in drows}
 nv = {f"{k}.{leaf}" for k in DR + ["output_draft"] for leaf in ("weight", "weight_scale", "weight_scale_2")}
-ok(set(D_) == (set(plain) | nv), f"f: row names {sorted(set(D_) ^ (set(plain) | nv))[:4]}")
+bfa = {f"{k}.bf16" for k in DR}  # (P3271 mtp_mx8: each replaced BF16 record also as <key>.bf16)
+ok(set(D_) == (set(plain) | nv | bfa), f"f: row names {sorted(set(D_) ^ (set(plain) | nv | bfa))[:4]}")
+for k in DR:
+    r, p_ = D_[k + ".bf16"], plain[k + ".weight"]
+    ok((r["file"], r["offset"], r["nbytes"], r["dtype"], list(r["dims"]), r["tp"], r["lin"], r["load"], r["block"]) ==
+       (p_["file"], p_["offset"], p_["nbytes"], "BF16", list(p_["dims"]), p_["tp"], "-", "bf16", "mtp_bf16"),
+       f"f: {k}.bf16 {r['dtype']} {r['tp']} {r['load']} {r['block']} (the BF16 record's place and split)")
 COLS_F = ("file", "offset", "nbytes", "dtype", "shape", "layer", "block", "part", "tp", "lin", "load")
 same = [n for n in plain if n not in nv and tuple(plain[n][c] for c in COLS_F) != tuple(D_[n][c] for c in COLS_F)]
 ok(not same, f"f: rows outside the drafter changed {same[:3]}")

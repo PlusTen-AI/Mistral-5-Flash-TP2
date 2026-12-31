@@ -21,25 +21,19 @@ Mistral's own serving code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, on one pair alone on its machines, the pack with the
-     drafter sidecar (Weights). Prefill: engine 1.0.16, 2026-12-28, --std's prefill cells (1.0.0's in its own column); decode: engine 1.0.0,
-     2026-12-24 (rounds without a copy decode as then). A new version adds its numbers and keeps the earlier ones. -->
-**Engine 1.0.16** (faster prompt reading; rounds without a copy decode exactly as before, so the decode numbers are 1.0.0's)
+<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.0.21 (the 1.0.20 release + the 8-bit drafter) on one pair, served
+     defaults, effort max, T 1.0, seed 1, 8K context, full replies (cap 8192), the pack with the drafter sidecar (Weights).
+     Decode from a run of that build; the cold-prompt read (128K row, 130,389 tokens) and the next turn (+9,084 new tokens,
+     93 % reused) from the same pair's prefill run the same day on a build with 1.0.20's prompt path (the 8-bit drafter and
+     the later multi-stream draft lanes change the drafter only, not the prompt steps). -->
+| Mistral-5 Flash on 2× DGX Spark (FITQ2 3.5 pack · 1M · served defaults · effort max) | 1.0.21 |
+| :--- | ---: |
+| reading a cold 128K-token prompt (130,389 tokens) | **2,831 tok/s** · 46.1 s |
+| the next turn (+9,084 new tokens), first token | **4.49 s** |
+| one agent writing code, tok/s | **55.4** |
+| four agents at once, total, tok/s | **110.4** |
 
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | 1 agent | 4 at once (total) |
-| :--- | ---: | ---: |
-| code | **47.7 tok/s** | **96.9 tok/s** |
-| JSON | 40.4 tok/s | 99.6 tok/s |
-| prose | 36.9 tok/s | 89.3 tok/s |
-
-| Prefill (a cold prompt · one request) | tok/s | first token | 1.0.0 · tok/s |
-| :--- | ---: | ---: | ---: |
-| 16K | 2,786 | 6.9 s | 2,664 |
-| 32K | 2,826 | 13.6 s | 2,614 |
-| 64K | **2,895** | 22.6 s | 2,742 |
-| 128K | 2,837 | 45.9 s | 2,662 |
-
-**1M context per request · 16 requests at once · a shared KV pool of ≈ 2.2M tokens.**
+**1M context per request · 16 requests at once · a shared KV pool of ≈ 2.0M tokens.**
 
 ```sh
 git clone https://github.com/PlusTen-AI/Mistral-5-Flash-TP2.git && cd Mistral-5-Flash-TP2
@@ -51,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -59,7 +53,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
   indexer, all 512 routed experts by the model's own routing, the MTP drafter, the vision tower — nothing dropped. The
   math follows Mistral's own serving code; every weight runs as the pack stores it.
 - **Fits in two Sparks.** 422B parameters in a 182.5 GB pack, KL 0.008 from the original on final answers, with room
-  left for a ≈ 2.2M-token KV pool.
+  left for a ≈ 2.0M-token KV pool.
 - **Drafting that never changes a reply.** The checkpoint's MTP layer writes up to six drafts a round, as many as its
   confidence and the load are worth, by one rule at every temperature; replies that repeat earlier text get copy
   drafts, also while other requests decode beside them. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
@@ -138,15 +132,24 @@ activations there too).
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the tables at the top. -->
-The tables at the top: `server/bench_lite.py --std` on one pair, served defaults — answers of 2,048 tokens after an
-8K-token context with effort max, then cold prompts of 16K to 128K read alone (16K: the median of three).
-
-| Drafts accepted (MTP, up to 6 a round) · 1.0.0 | 1 agent | 4 at once |
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (2026-12-30); the needle line from
+     checks/server_check.py. -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
 | :--- | ---: | ---: |
-| code | 63 % | 61 % |
-| JSON | 53 % | 61 % |
-| prose | 48 % | 52 % |
+| 1 agent writing code | **55.4** | 60 % |
+| 4 at once writing code (total) | **110.4** | 64 % |
+| 1 agent writing prose | 45.3 | 49 % |
+| 4 at once writing prose (total) | **111.0** | 56 % |
+
+| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
+| :--- | ---: | ---: | ---: |
+| 8K | 10,589 | 2,557 | 4.14 s |
+| 32K | 42,103 | 2,860 | 14.72 s |
+| 64K | 65,156 | **2,886** | 22.58 s |
+| 128K | 130,389 | 2,831 | 46.05 s |
+| 256K | 260,873 | 2,698 | 96.68 s |
+
+The next turn, after the 128K read (+9,084 new tokens, 93 % reused): first token in **4.49 s**.
 
 A prompt near the 1M limit (998,936 tokens) is read and answered in 454 s, with three facts placed at 10 / 50 / 90 % of it
 all found.
@@ -176,7 +179,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.slots` | `16` | Requests served at the same time |
 | `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; filled on two Sparks with 6 GiB a node left free) |
+| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; on two Sparks, with 6 GiB a node left free, it fills ≈ 8.1 GiB ≈ 2.0M) |
 | `server.fitq_act` | `a8_prefill` | Prompt chunks on int8 activations; `a16`: 16-bit activations everywhere (slower prompts) |
 | `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
 | `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |

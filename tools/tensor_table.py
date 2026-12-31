@@ -97,7 +97,9 @@ is 128-blocks but not 2 × 128-blocks (pruned layers 14 / 23 / 28 / 30) splits u
 Drafter sidecar (a FITQ folder with drafter.json — tools/drafter_nvfp4.py: the serving folder = the pack's files
 hard-linked + model-drafter-nvfp4.safetensors + drafter.json): the MTP layer's BF16 linear records drafter.json
 "replaces" (mtp_linear, DSA wq / wk / wv / wo, indexer wq_b, latent down / up, shared w1 / w2: exact BF16 records of the
-manifest, checked) are not read; the sidecar gives each as modelopt NVFP4 — <key>.weight U8 [n, k/2], <key>.weight_scale
+manifest, checked) are not read as <key>.weight — each stays in the table as <key>.bf16 (block mtp_bf16, load bf16, the
+weight's split; not in the memory groups: the engine reads it only for P3271 mtp_mx8's MXFP8 copy); the sidecar gives
+each as modelopt NVFP4 — <key>.weight U8 [n, k/2], <key>.weight_scale
 F8_E4M3 [n, k/16], <key>.weight_scale_2 F32 [] — and the draft head output_draft the same way (from the checkpoint's
 BF16 head). Rules: the BF16 record's split on the codes and the scales alike (mtp_linear d1, shared w1 d0 / w2 d1, the
 rest rep; output_draft d0: the vocabulary halves), weight_scale_2 rep; load e2m1 / e4m3 / f32. The sidecar's key set
@@ -161,7 +163,9 @@ def _gdp(q):
     m = re.fullmatch(r"(wq|wk|wv|wo_gate|wo)\.(trellis|suh|svh|mul1|streams|s_row|out_signs|sign_in)", q)
     if m:
         return "gdp", m.group(1), "in" if m.group(1) == "wo" else "out"
-    if re.fullmatch(r"(w_beta|w_decay)\.weight|[qkv]_conv1d\.weight|decay\.(A_log|dt_bias)|o_norm\.weight", q):
+    if re.fullmatch(r"(w_beta|w_decay)\.weight", q):  # (both ranks' heads on each: the engine's P4827 runs them on its rows)
+        return "gdp", q.rsplit(".weight", 1)[0], "tp:rep"
+    if re.fullmatch(r"[qkv]_conv1d\.weight|decay\.(A_log|dt_bias)|o_norm\.weight", q):
         return "gdp", q.rsplit(".weight", 1)[0], "tp:d0"
     raise SystemExit(f"unclassified GDP tensor attention.{q} (wq / wk / wv / wo_gate / wo must be EXL3)")
 
@@ -204,6 +208,9 @@ def _mtp_keep(name):
     (the natives both forms share: classify's own rules)"""
     L = str(MTP_LAYER)
     key, leaf = name.rsplit(".", 1)
+    if leaf == "bf16" and key in NVKEYS:                   # (P3271: a replaced BF16 record — its weight's rule)
+        k = _mtp_keep(key + ".weight")
+        return k[0], "mtp_bf16", k[2], k[3]
     if leaf != "weight" and (key not in NVKEYS or leaf not in NV_LEAF):
         if not re.fullmatch(r"mtp_layers\.0\.experts\.\d+\.w[12]", key):
             return None                                    # (natives: classify's own rules)
@@ -376,6 +383,10 @@ def load_form(r):
         return FORM
     if r["block"] == "mtp_expert":                         # (KEEP: the MXFP4 experts as stored, Nano's forms)
         return {"weight": "e2m1", "weight_scale": "ue8m0"}[leaf]
+    if r["block"] == "mtp_bf16":                           # (P3271: a replaced record as stored)
+        if dt != "BF16":
+            raise SystemExit(f"{r['name']}: dtype {dt} (BF16)")
+        return "bf16"
     if r["name"].rsplit(".", 1)[0] in NVKEYS:              # (the drafter sidecar's NVFP4)
         if NV_LEAF.get(leaf, ("",))[0] != dt:
             raise SystemExit(f"{r['name']}: dtype {dt} (NVFP4 {leaf})")
@@ -769,7 +780,8 @@ def fitq_rows(pack):
         if kind == "exact" and name in replaced:          # (the drafter sidecar holds it as NVFP4: not read)
             used.add(name)
             n["replaced"] += 1
-            continue
+            take(name, name[:-len("weight")] + "bf16")    # (P3271 mtp_mx8: the BF16 record as <key>.bf16 beside
+            continue                                       #  the NVFP4 rows — read only for the MXFP8 copy)
         if kind == "exact":
             if rec["parts"] != {"data": name}:
                 raise SystemExit(f"{name}: exact record parts {rec['parts']}")
@@ -1002,6 +1014,8 @@ def check(rows):
         elif r["block"] == "ablit":                       # (ablit sidecar: q [out], z [in], c [1] — fp32)
             o, i_ = logical[key + ".weight"]
             d, dt = {"r1_q": [o], "r1_z": [i_], "r1_c": [1]}[part], "F32"
+        elif r["block"] == "mtp_bf16":                     # (P3271: the replaced BF16 record as stored)
+            d, dt = logical[key + ".weight"], "BF16"
         elif key in NVKEYS:                                # (drafter sidecar: NVFP4 codes [o, i/2], e4m3 [o, i/16], g [])
             o, i_ = logical[key + ".weight"]
             dt = NV_LEAF[part][0]
@@ -1023,7 +1037,8 @@ def check(rows):
         if r["nbytes"] != ISZ[r["dtype"]] * math.prod(r["dims"]):
             raise SystemExit(f"{n}: nbytes ≠ shape × dtype")
         for rk in range(WORLD):
-            G[r["block"]][rk] += local_bytes(r, rk)
+            if r["block"] != "mtp_bf16":                   # (P3271's source rows: on the device only as MXFP8)
+                G[r["block"]][rk] += local_bytes(r, rk)
     for k, s in lin.items():
         if len(s) != 1:
             raise SystemExit(f"{k}: the parts of one linear disagree {s}")

@@ -5,7 +5,8 @@
 // Library policy (GdpPolicy): 20 heads 1:1 (cluster = the head's two V-slices of 32 rows; P2960's prefill: four of 16,
 // P2962's: delta_pfw on two of 32),
 // three updates a token (product form), v 64, chunks of 4 rows on chip (prefill 8), e^g one per head =
-// exp(max(A·softplus(d + dt_bias), −20)) with IEEE expf / logf (the library's kDecayLB), β and the output gate by IEEE
+// exp(max(A·softplus(d + dt_bias), −20)) with IEEE expf / logf (the library's kDecayLB; decode / verify under P4868
+// softplus = log1pf(expf(·)): GdpPolicyDec), β and the output gate by IEEE
 // sigmoid, conv taps bf16 in an fp32 fma chain (the fork's exact fp32 products), l2norm x / sqrt(Σx² + 1e-6), mamba2
 // gate before the norm with a weight row a head, PDL entry when P380 asks; records row after row (gdp.h).
 #include "kernels/gdp/gdp.h"
@@ -59,7 +60,17 @@ static_assert((kGdpH * 4) % 16 == 0 && (kGdpH * 4 + kGdpV * 4) % 16 == 0 &&
 static_assert((kSBytes + kConvBytes) % 16 == 0 && (kGdpYN * 2) % 16 == 0 && kGdpZ0 % 8 == 0 && kGdpB0 % 2 == 0,
               "state blob, y row, z / β offsets (delta::In alignment)");
 
-delta::Consts<GdpPolicy> gdp_consts(const GdpW& w) { return {w.conv_w, w.A, w.dt_bias, w.norm_w}; }
+// P4868 gdp_dec_log1p: the decode / verify launches' policy with the fork's decode softplus — torch F.softplus,
+// log1p(exp(x)) (F/gdp.py compute_log_decay; delta.cuh kSoftplusLog1p); the prefills keep GdpPolicy's log(1 + exp)
+// (the fork's Triton bounded_log_decay for Frost). The same shape and records (commit replays them: either policy)
+struct GdpPolicyDec : GdpPolicy {
+  static constexpr bool kSoftplusLog1p = true;
+};
+
+template <class P = GdpPolicy>
+delta::Consts<P> gdp_consts(const GdpW& w) {
+  return {w.conv_w, w.A, w.dt_bias, w.norm_w};
+}
 
 float bf16_host(const uint8_t* p) {
   uint16_t u;
@@ -155,16 +166,36 @@ void gdp_forward(GdpKind kind, const GdpW& w, const GdpIn& in, bf16* core, GdpSt
       delta::launch_pf<GdpPolicy>(gdp_consts(w), in, core, o_tap, states, seq_start, B, s);
     return;
   }
-  delta::launch_dec<GdpPolicy, false, false>(gdp_consts(w), in, core, o_tap, states, nullptr, nullptr, nullptr,
-                                             seq_start, B, p380::on(M), s);
+  if (patch::on(patch::gdp_dec_log1p))  // (P4868)
+    delta::launch_dec<GdpPolicyDec, false, false>(gdp_consts<GdpPolicyDec>(w), in, core, o_tap, states, nullptr, nullptr,
+                                                  nullptr, seq_start, B, p380::on(M), s);
+  else
+    delta::launch_dec<GdpPolicy, false, false>(gdp_consts(w), in, core, o_tap, states, nullptr, nullptr, nullptr,
+                                               seq_start, B, p380::on(M), s);
 }
 
 void gdp_verify(const GdpW& w, const GdpIn& in, bf16* core, GdpState* const* states, GdpRec* const* recs,
                 GdpRec* const* pend, const int* npend, const int* seq_start, int B, int M, cudaStream_t s) {
   if (B <= 0) return;
   if (M > B * kGdpRecRows) qlog::fail("gdp", "gdp_verify: %d rows > %d sequences × %d", M, B, kGdpRecRows);
-  delta::launch_dec<GdpPolicy, true, true>(gdp_consts(w), in, core, nullptr, states, recs, pend, npend, seq_start, B,
-                                           p380::on(M), s);
+  if (patch::on(patch::gdp_dec_log1p))  // (P4868)
+    delta::launch_dec<GdpPolicyDec, true, true>(gdp_consts<GdpPolicyDec>(w), in, core, nullptr, states, recs, pend, npend,
+                                                seq_start, B, p380::on(M), s);
+  else
+    delta::launch_dec<GdpPolicy, true, true>(gdp_consts(w), in, core, nullptr, states, recs, pend, npend, seq_start, B,
+                                             p380::on(M), s);
+}
+
+template <class P>
+__global__ void k_test_log_decay(const float* x, const float* dtb, const float* A, int n, int H, float* g) {
+  const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) g[i] = delta::softplus_g_lb<delta::OptLog1p<P>::v>(x[i], dtb[i % H], A[i % H], P::kDecayLB);
+}
+void gdp_test_log_decay(const float* x, const float* dtb, const float* A, int n, int H, bool l1p, float* g,
+                        cudaStream_t s) {
+  if (n <= 0) return;
+  if (l1p) k_test_log_decay<GdpPolicyDec><<<(n + 255) / 256, 256, 0, s>>>(x, dtb, A, n, H, g);
+  else k_test_log_decay<GdpPolicy><<<(n + 255) / 256, 256, 0, s>>>(x, dtb, A, n, H, g);
 }
 
 void gdp_commit(GdpState* const* states, GdpRec* const* recs, const int* n, int L, int B, cudaStream_t s) {

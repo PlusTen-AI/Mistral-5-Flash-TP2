@@ -46,7 +46,7 @@ CKPT_ALIGN = 64
 # MODEL: a prompt's last piece may read up to this many rows past server.chunk (with server.checkpoint_inside and the
 # binding's last_ckpts — the scheduler reads a lone prompt's last piece as one LAST step saving its planned points and
 # P146's prompt-end point inside it: the GDP state at a point can only be copied while a step passes it): a prompt of
-# k · 8,192 + 1 … 64 rows ends in one step of chunk + its rest, not a chunk and a step of the 1 … 64 rows (a short
+# k · chunk + 1 … 64 rows ends in one step of chunk + its rest, not a chunk and a step of the 1 … 64 rows (a short
 # step reads ~45 % of the routed experts: 137 ms at 31 rows, C–D 12-30 call_trace). The step buffers take chunk + 64
 # rows (engine_gib: +0.03 GiB a rank, CHUNK_GIB's rate)
 CHUNK_LAST = CKPT_ALIGN
@@ -215,10 +215,20 @@ FITQ_ACT = ("a8", "a8_prefill")
 # (our EXL3 pack's was 65.01 / 77.95). Since 12-24 m5fvis the vision tower is split by columns (model/vision.h): rank 0
 # holds 1.53 GiB of it (was 3.16 + its 0.13 output / staging buffers) → − 1.76 (results/runs/2026-12-24-fitq/vision);
 # rank 1 1.64 + the 0.13 buffers and the uneven layers' extra block (+0.32) → rank 0's + 0.56
-ENGINE_GIB = 93.5 + 0.125 - 1.76 + 0.387  # (+ the A8 prompt decode cache, fitqp round 2: model.cc fitq_dcache_init, ≤ 127 MiB;
-                                          # + P4820 dsa_rsplit's stage, 396 MiB a rank — load log 12-28 rel-check)
+ENGINE_GIB = 93.5 + 0.125 - 1.76 + 0.387 + 0.08 + 0.024 + 0.387 + 0.16  # (+ the A8 prompt decode cache, fitqp round 2:
+                                          # model.cc fitq_dcache_init, ≤ 127 MiB; + P4820 dsa_rsplit's stage, 396 MiB a rank
+                                          # — load log 12-28 rel-check; + P4827 pf_gdp_a8: w_decay / w_beta on both ranks
+                                          # 80 MB and QA8 + DBF 6,144 B a row outside P4821's arena, 4096 rows 0.024;
+                                          # + P4872 dsa_rs_long: the stages to position 262,144, 396 MiB more a rank;
+                                          # + P4861 gdp_owo: the peer's input half of gdp.wo × 40, the load log 81.51 → 81.67
+                                          # GiB, C–D 12-31 m5f-pfG g2 — its OQS / OQ8 rows inside the arena's slack)
 CHUNK_GIB = 2.0      # per 4096 chunk rows above 4096: step buffers (≈ 1.8× Nano's rows: H 5632, the wider GDP / DSA rows)
-                     # + MoE scratch — estimate
+                     # + MoE scratch — estimate (the base layout: A–B 12-31 m5f-pfA c1, 16,448 against 8,256 rows +3.70 GiB
+                     # at ready = 1.85 per 4096). With P4821 pf_arena (the default) a step row takes ~281 KB of buffers
+                     # instead of 412 KB (model.cc lay_mem): against this rate's 8,256 rows the allocations add +0.48 GiB
+                     # at 12,352 rows and +1.72 at 16,448 (step buffers, MoE scratch, FITQ workspace) — CHUNK_ARENA_GIB
+                     # through both, the same 4096-row base (the start check: an over-estimate stays safe)
+CHUNK_ARENA_GIB = 1.24 + 0.024  # (+ P4827's QA8 + DBF rows, outside the arena)
 # growing caches a token on one rank: 12 DSA layers + the MTP layer × (528 B KV row + 132 B indexer key), split by
 # position (each rank half)
 TOKEN_BYTES = 13 * (528 + 132) / 2
@@ -561,7 +571,8 @@ RANK0_GIB = 1.0
 
 def engine_gib(chunk, rank=0):
     """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (rank 1: the tower's adapter + buffers)."""
-    return ENGINE_GIB + (0.56 if rank else 0.0) + max(0, chunk - 4096) * CHUNK_GIB / 4096  # (rank 1: +0.11 + 0.13 + 0.32)
+    # (rank 1: +0.11 + 0.13 + 0.32; P4821 pf_arena, on by default: its rate)
+    return ENGINE_GIB + (0.56 if rank else 0.0) + max(0, chunk - 4096) * CHUNK_ARENA_GIB / 4096
 
 
 # MODEL: checks/server_check.py — the media the model reads ("image", "video"; () = text only) and the prompt rows of

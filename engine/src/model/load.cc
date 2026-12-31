@@ -186,9 +186,47 @@ struct Loader {
     g.wz = x3(a + "wo_gate", kH, kGdpCore);
     // the decay / β projections stay as stored (40 / 120 rows: no EXL3 tiles — conv.md), one bf16 GEMM (the fork's
     // w_decay_beta: bf16 out, fp32 sums)
-    g.db = lin({a + "w_decay.weight", a + "w_beta.weight"}, true, PF12_DB);
+    // (the table holds both ranks' rows of w_decay [40] / w_beta [120] — tools/tensor_table.py, for P4827): db = this
+    // rank's [w_decay 20 ‖ w_beta 60] (the bytes and lin_make call lin_upload made from the d0 halves), dbf = rank 0's
+    // then rank 1's [decay ‖ β] (P4827 prompt steps: every head on this rank's rows) in db's K splits
+    {
+      want_dt(a + "w_decay.weight", "BF16"), want_dt(a + "w_beta.weight", "BF16");
+      std::vector<int64_t> sd, sb;
+      const auto vd = W.slice(a + "w_decay.weight", &sd), vb = W.slice(a + "w_beta.weight", &sb);
+      const int nd = kGdpB0, nb = kGdpDB - kGdpB0, w = W.world(), r = W.rank();
+      if (sd.size() != 2 || sb.size() != 2 || sd[0] != nd * w || sb[0] != nb * w || sd[1] != kH || sb[1] != kH)
+        qlog::fail("load", "%s: w_decay / w_beta not [%d / %d, %d] (the table's tp:rep rows)", a.c_str(), nd * w, nb * w, kH);
+      const size_t row = size_t(kH) * 2;
+      auto part = [&](std::vector<uint8_t>& o, int rk) {
+        o.insert(o.end(), vd.begin() + rk * nd * row, vd.begin() + (rk + 1) * nd * row);
+        o.insert(o.end(), vb.begin() + rk * nb * row, vb.begin() + (rk + 1) * nb * row);
+      };
+      std::vector<uint8_t> own, all;
+      part(own, r);
+      for (int rk = 0; rk < w; rk++) part(all, rk);
+      const int mode = !patch::on(patch::lin12_load) ? kPack12None
+                       : PF12_DB && patch::on(patch::lin12_prefill) ? kPack12Only : kPack12Both;
+      g.db = lin_make(WMat::BF16, kGdpDB, kH, own.data(), nullptr, 0, mode);
+      g.db.dec12 = mode == kPack12Both && !PF12_DB;
+      if (g.db.w) bytes += size_t(g.db.npad) * g.db.k * 2;
+      if (g.db.pk) {
+        const size_t pb = size_t(g.db.npad / 16) * (g.db.k / 32) * 768 + g.db.npad + (size_t(g.db.npad / 16) + 1) * 4 +
+                          size_t(g.db.pk_nx) * 4;
+        bytes += pb, b12 += pb, n12 += size_t(g.db.n) * g.db.k, nx += g.db.pk_nx;
+        if (g.db.w) bbf += size_t(g.db.npad) * g.db.k * 2;
+      }
+      g.dbf = lin_make(WMat::BF16, w * kGdpDB, kH, all.data(), nullptr, g.db.split, kPack12None);
+      bytes += size_t(g.dbf.npad) * g.dbf.k * 2;
+    }
     if (g.db.n != kGdpDB || g.db.k != kH) qlog::fail("load", "%s: [w_decay ‖ w_beta] %d × %d", a.c_str(), g.db.n, g.db.k);
-    g.wo = x3(a + "wo", kGdpCore, kH);
+    if (patch::on(patch::gdp_owo) && W.has(a + "wo.streams") && W.world() == 2) {  // P4861: the whole wo, wo its view
+      size_t b = 0;
+      g.wof.f = fitq_upload_whole(W, a + "wo", 2 * kGdpCore, kH, devs, &b, &g.wo.f);
+      g.wof.f.a8d = true;
+      bytes += b, ebytes += b, nfitq++;
+    } else {
+      g.wo = x3(a + "wo", kGdpCore, kH);
+    }
     g.wo.f.a8d = true;  // (P1440 fitq_a8d's linears: gdp.wo, the latent up, the shared w1 / w2 — read only with it)
     g.wo_r1 = r1(a + "wo", kGdpCore, kH);
     g.core = gdp_upload(W, sub);
@@ -213,6 +251,16 @@ struct Loader {
         m.rh[h] = lin_make(WMat::BF16, kExperts / 2, kH, v.data() + size_t(h) * (kExperts / 2) * kH * 2, nullptr, split, mode);
         m.rh[h].dec12 = d12;
       }
+      // P4825 (load.h MoeW::rall): the whole bf16 copy once, each half's bf16 copy a view into it — lin_make's layout is
+      // [16-row tile][k32 block], so half h is tiles 16·h … (256 rows: no padding), byte for byte its own lin_make's
+      m.rall = lin_make(WMat::BF16, kExperts, kH, v.data(), nullptr, split, kPack12None);
+      if (m.rall.npad != kExperts || m.rall.split != split || m.rh[0].npad != kExperts / 2)
+        qlog::fail("load", "%s gate: whole copy npad %d split %d", p.c_str(), m.rall.npad, m.rall.split);
+      for (int h = 0; h < 2; h++)
+        if (m.rh[h].w) {
+          CUDA_CHECK(cudaFree(m.rh[h].w));
+          m.rh[h].w = static_cast<uint8_t*>(m.rall.w) + size_t(h) * (kExperts / 2) * kH * 2;
+        }
       fitq_split_cols(m.down, kMoeLatent / 2, m.dh);
       m.rsplit = true;
     }
@@ -245,7 +293,8 @@ void free_dsa(DsaW& d) {
     if (p) cudaFree(p);
 }
 void free_moe(MoeW& m) {
-  lin_free(m.router), lin_free(m.rh[0]), lin_free(m.rh[1]);
+  if (m.rall.w) m.rh[0].w = m.rh[1].w = nullptr;  // (P4825: views into rall)
+  lin_free(m.router), lin_free(m.rh[0]), lin_free(m.rh[1]), lin_free(m.rall);
   for (void* p : {(void*)m.bias, (void*)m.lnorm, (void*)m.sc_norm})
     if (p) cudaFree(p);
   if (m.ex) moe_free(m.ex), m.ex = nullptr;
@@ -390,6 +439,62 @@ FitqLin fitq_upload(const Weights& W, const std::string& k, int in, int out, std
   return f;
 }
 
+FitqLin fitq_upload_whole(const Weights& W, const std::string& k, int in, int out, std::vector<void*>& dev,
+                          size_t* bytes, FitqLin* hv) {
+  const int r = W.rank(), w = W.world();
+  const FitqLin own = [&] {  // (this rank's slice as fitq_upload reads it: the shapes, the code, the bytes to compare)
+    std::vector<void*> tmp;
+    FitqLin f = fitq_upload(W, k, in / w, out, tmp, nullptr);
+    for (void* p : tmp) CUDA_CHECK(cudaFree(p));
+    return f;
+  }();
+  FitqLin f = own;
+  f.in = in;
+  const size_t wd = size_t(fitq_words(f.code)), hb = size_t(in / w / 16) * (out / 16) * wd * 4;
+  auto put = [&](const void* h, size_t n) {
+    void* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, std::max<size_t>(n, 16)));
+    CUDA_CHECK(cudaMemcpy(d, h, n, cudaMemcpyHostToDevice));
+    dev.push_back(d);
+    if (bytes) *bytes += n;
+    return d;
+  };
+  auto whole = [&](const std::string& n, size_t want, size_t part, size_t part_at) {
+    auto all = W.raw(n);
+    auto sl = W.slice(n);
+    if (all.size() != want || sl.size() != part || std::memcmp(all.data() + part_at, sl.data(), part))
+      qlog::fail("load", "%s: the whole record (%zu B) is not the rank slices in order (want %zu, slice %zu at %zu)",
+                 n.c_str(), all.size(), want, sl.size(), part_at);
+    return all;
+  };
+  {
+    auto b = whole(k + ".streams", hb * w, hb, hb * r);
+    f.streams = static_cast<const uint32_t*>(put(b.data(), b.size()));
+  }
+  {
+    auto b = whole(k + ".s_row", size_t(out) * 4, size_t(out) * 4, 0);
+    f.s_row = static_cast<const float*>(put(b.data(), b.size()));
+  }
+  {
+    const size_t sb = size_t(in / w / 32) * 4;
+    auto b = whole(k + ".sign_in", sb * w, sb, sb * r);
+    std::vector<half> v(in);
+    fitq_signs(reinterpret_cast<const uint32_t*>(b.data()), 0, in, v.data());
+    f.sin = static_cast<const half*>(put(v.data(), size_t(in) * 2));
+  }
+  if (f.rot_out > 1) {
+    auto b = whole(k + ".out_signs", size_t(out / 32) * 4, size_t(out / 32) * 4, 0);
+    std::vector<half> v(out);
+    fitq_signs(reinterpret_cast<const uint32_t*>(b.data()), 0, out, v.data());
+    f.sout = static_cast<const half*>(put(v.data(), size_t(out) * 2));
+  }
+  *hv = f;
+  hv->in = in / w;
+  hv->streams = f.streams + hb / 4 * r;
+  hv->sin = f.sin + size_t(in / w) * r;
+  return f;
+}
+
 QLin qlin_upload(const Weights& W, const std::string& k, int in, int out, std::vector<void*>& dev, size_t* bytes) {
   QLin q;
   if (W.has(k + ".streams")) q.f = fitq_upload(W, k, in, out, dev, bytes);
@@ -524,7 +629,7 @@ void free_model(ModelW& M) {
       if (c->d) cudaFree(c->d), c->d = nullptr;
     for (bf16* p : {B.attn_norm, B.ffn_norm})
       if (p) cudaFree(p);
-    lin_free(B.g.db);
+    lin_free(B.g.db), lin_free(B.g.dbf);
     if (B.g.core.conv_w) cudaFree(const_cast<bf16*>(B.g.core.conv_w));  // (gdp_upload's one block)
     free_dsa(B.d);
     free_moe(B.m);

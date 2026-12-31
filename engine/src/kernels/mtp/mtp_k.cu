@@ -6,7 +6,11 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <thread>
+#include <vector>
 
 #include "core/log.h"
 
@@ -408,6 +412,14 @@ __global__ void k_gdump(const bf16* __restrict__ g, int B, int n, bf16* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) ring[size_t(base + b) * n + i] = g[size_t(b) * n + i];
   }
 }
+// P3272: cv[b][j] = lh[b][idx[b][j]] (one thread an entry)
+__global__ void k_pick(const float* __restrict__ lh, long ldh, const int* __restrict__ idx, int K,
+                       float* __restrict__ cv) {
+  const int b = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= K) return;
+  cv[size_t(b) * K + j] = lh[size_t(b) * ldh + idx[size_t(b) * K + j]];
+}
+
 }  // namespace
 
 void mtp_lane_ids(int* ids, int k, int B, const int* live, cudaStream_t s) {
@@ -491,6 +503,54 @@ void lr_rerank(const void* w, const uint8_t* sc, float gs, int k, const bf16* g,
   k_rerank<<<dim3((K + 7) / 8, B), 256, 0, s>>>(static_cast<const uint8_t*>(w), sc, gs * (1.f / 256.f), k, g, ldg, idx,
                                                 K, lh, ldh, cv);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void lr_pick(const float* lh, long ldh, const int* idx, int K, int B, float* cv, cudaStream_t s) {
+  if (B <= 0) return;
+  if (K < 1) qlog::fail("mtp", "lr_pick: K %d", K);
+  k_pick<<<dim3(unsigned((K + 255) / 256), B), 256, 0, s>>>(lh, ldh, idx, K, cv);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void mx8_quant(const bf16* w, int n, int k, uint8_t* q, uint8_t* sc) {
+  if (n < 1 || k < 32 || k % 32) qlog::fail("mtp", "mx8_quant: %d×%d (k a multiple of 32)", n, k);
+  const int KB = k / 32;
+  auto rows = [&](int r0, int r1) {
+    for (int r = r0; r < r1; r++)
+      for (int j = 0; j < KB; j++) {
+        const bf16* x = w + size_t(r) * k + 32 * j;
+        float a = 0.f;
+        for (int e = 0; e < 32; e++) a = std::max(a, std::fabs(__bfloat162float(x[e])));
+        // ue8m0 = the biased exponent of fl(amax / 448), + 1 when it is not a power of two (Mia's float_to_ue8m0_ceil)
+        const float t = a * (1.0f / 448.0f);
+        uint32_t u;
+        std::memcpy(&u, &t, 4);
+        const uint32_t ex = (u >> 23) & 0xFFu, ma = u & 0x7FFFFFu;
+        uint32_t e8 = t > 0.f ? ex + ((ma != 0 && (ex != 0 || ma > 0x400000u)) ? 1u : 0u) : 0u;
+        e8 = std::min(e8, 254u);
+        sc[size_t(r) * KB + j] = uint8_t(e8);
+        uint8_t* o = q + size_t(r) * k + 32 * j;
+        if (!e8) {  // (an all-zero group: codes 0, any scale)
+          std::memset(o, 0, 32);
+          continue;
+        }
+        const uint32_t iu = (254u - e8) << 23;  // 2^(127 − e8)
+        float inv;
+        std::memcpy(&inv, &iu, 4);
+        for (int e = 0; e < 32; e++) {
+          const float v = std::min(std::max(__bfloat162float(x[e]) * inv, -448.f), 448.f);
+          o[e] = uint8_t(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+        }
+      }
+  };
+  const int T = std::max(1, std::min(32, int(std::thread::hardware_concurrency())));
+  std::vector<std::thread> th;
+  const int per = (n + T - 1) / T;
+  for (int t = 0; t < T; t++) {
+    const int r0 = t * per, r1 = std::min(n, r0 + per);
+    if (r0 < r1) th.emplace_back(rows, r0, r1);
+  }
+  for (auto& x : th) x.join();
 }
 
 void gdump_rows(const bf16* g, int B, int n, bf16* ring, unsigned* cnt, int cap, cudaStream_t s) {

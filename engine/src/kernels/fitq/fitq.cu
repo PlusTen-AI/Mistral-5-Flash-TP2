@@ -48,7 +48,17 @@ FitqModel fitq_model() {
   m.a8p = m.a8d && patch::on(patch::fitq_a8p);  // (P1441: the shared expert's pair — layer.cc mlp_ops)
   m.tune = patch::on(patch::tune);  // (P900: gemm8d's picks from model/tune_table.h, kFitqA8)
   m.pf8n = patch::on(patch::fitq_pf8n);
+  m.pf8m = m.pf8s = patch::on(patch::fitq_pf8m);  // (P1427, Glimmer's: the sums from 1.5 · 2^23 + the stage released in parts)
   m.pf_res = patch::on(patch::fitq_pf_res) ? kPfRes : 0;
+  m.grp9 = patch::on(patch::pf_lane_fit);  // (P4981: a 2,080-row lane's 17th row block in the group before)
+  // P1442 (common): the A8 prompt decode cache at ≥ 1024 rows and K ≥ 1024 as a ring — gdp.wo (K 1280), the latent up
+  // (K 1536) and the SP halves (moe.down, dsa.wo at 1,024 / 1,040 rows) by gemm8r_k instead of gemm8w_k; the cache's
+  // size unchanged (model.cc: the dense FFN's set stays the largest)
+  if (patch::on(patch::fitq_dc_rows)) m.dc_min_rows = 1024, m.dc_min_in = 1024;
+  m.g16 = patch::on(patch::fitq_g16);  // (P1443: row-block groups of 16 — a lane's weights streamed once a call)
+  // P1444 (common; sum order: gate --pf + golden): the prompt kind's A8 calls as one chain over the K128 blocks, the
+  // cached ones by gemm8q_k's 256 × 128 tiles
+  m.ch1 = m.q256 = patch::on(patch::fitq_q256);
   return m;
 }
 

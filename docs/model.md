@@ -44,7 +44,7 @@ checkpoint's is `tools/ckpt_params.json`. In four MoE layers (14, 23, 28, 30) th
 
 | tensors | in the pack | how the engine runs them |
 |---|---|---|
-| routed experts w1 / w2 | FITQ2 fq3p5 | decode, draft and verify rows **A16** (16-bit activations in the rotated basis, fp32 sums); prompt chunks **A8** (`server.fitq_act = "a8_prefill"`: int8 activations per (token, 128 columns), b12x's FP32 order); the routing weight after w2, the slots summed in fp32 (kernels/moe) |
+| routed experts w1 / w2 | FITQ2 fq3p5 | decode, draft and verify rows **A16** (16-bit activations in the rotated basis, fp32 sums); prompt chunks **A8** (`server.fitq_act = "a8_prefill"`: int8 activations per (token, 128 columns), b12x's FP32 order); each expert's output rounded to bf16, the routing weight after it, the slots summed in fp32 in slot order (FlashInfer's finalize; kernels/moe) |
 | GDP wq / wk / wv / wo_gate / wo, DSA wq / wk / wv / wo, latent down / up, shared w1 / w2, dense w1 / w2 | FITQ2 fq5 | the same two routes, bf16 out (common kernels/fitq) |
 | indexer wq_b | FITQ2 fq6 | the same |
 | `output` (head) | FITQ2 fq6 | A16, fp32 logits |
@@ -102,7 +102,8 @@ j = 1..3; w_beta rows [h][j] (120), w_decay [h] (40), wo_gate [h][64]; `o_norm.w
 [q | k1..3 | v1..3 | z] = x·[wq; wk; wv; wo_gate]ᵀ            bf16, fp32 accumulate (pack: four FITQ2 linears)
 [d | b]                 = x·[w_decay; w_beta]ᵀ                 bf16 out (as stored)
 q, k, v                 = SiLU(causal_conv4(·))                fp32 products, tap order; bf16 out
-g_h   = max(−exp(A_log_h)·softplus(d_h + dt_bias_h), −20)      fp32 (softplus linear above 20) — Flash's lower bound
+g_h   = max(−exp(A_log_h)·softplus(d_h + dt_bias_h), −20)      fp32 (softplus linear above 20; decode / verify torch's
+                                                               log1p(exp(x)), prefill log(1 + exp(x))) — Flash's lower bound
                                                                (F/gdp.py compute_log_decay → clamp_min; Nano has none)
 β_hj  = σ(b_hj)                                                fp32
 q̂ = q/√(Σq² + 1e-6)·128^−½ ;  k̂_j = k_j/√(Σk_j² + 1e-6)
@@ -136,8 +137,10 @@ w_h = fp32(bf16(weights_proj·a))_h · s_q,h · 128^−½ · 8^−½     (the he
 iq, ik → e4m3 with one pow2 scale per 128; keys 132 B a token (64-token blocks)
 logit(t, j) = s_k,j · Σ_h w_h · ReLU(q8_h·k8_j)      fp32, j ∈ [0, t]
 sel = top-2048(logit) (all rows when t + 1 ≤ 2048); ties → ours: higher score, then lower index
-o   = softmax(q·Kselᵀ / 16)·Vsel                     fp32 QK, base-2 online softmax, bf16 P × V, fp32 accumulate
-out = wo(o)
+o   = softmax(q·Kselᵀ / 16)·Vsel                     fp32 QK, base-2 online softmax, bf16 P × V, fp32 accumulate;
+                                                    o · rcp.approx(l) (FlashMLA's fast-math build)
+out = wo(o)                                          TP2: each rank's 16 heads' partial rounded to bf16, the two
+                                                    summed in fp32, one rounding (the fork's o_proj at TP 2)
 ```
 
 All 12 DSA layers are `full` (own indexer), nothing shared. Bytes a token: KV 12 × 528 + keys 12 × 132 = 7,920 B (+ the
@@ -151,7 +154,8 @@ key_e  = l_e + bias_e                                        Flash: router_bias_
 top-10 of 512 by key, descending; ties to the lower id
 w_k    = σ(l_k) / Σ_10 σ · 3.16                              fp32
 z      = routed_expert_down_proj · c                         5632 → 1536, bf16
-r      = Σ_k w_k · E_k(z),   E(z) = w2 · act_e(w1 · z)        w1 [7168, 1536], w2 [1536, 7168]; weights after w2, fp32
+r      = Σ_k w_k · E_k(z),   E(z) = w2 · act_e(w1 · z)        w1 [7168, 1536], w2 [1536, 7168]; E_k(z) bf16 (GEMM2's
+                                                             output), w_0·y_0 then fp32 fma in slot order (FlashInfer)
 [TP2: all-reduce r, bf16]
 routed = routed_expert_up_proj · RMSNorm₁₅₃₆(r)              vLLM unfused RMSNorm (two roundings), 1536 → 5632
 act_e(x) = ReLU(16·tanh(x·fl(1/16)))²                        experts: fp32 (FlashInfer's epilogue form)

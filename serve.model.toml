@@ -39,6 +39,13 @@ memory_hard_floor_gib = 2.0
 # draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the rule:
 # an idle server is back at its memory after start
 memory_idle_reclaim_s = 60
+# rank 1 reads the command link in its engine thread and spins on it 20 ms after each call, a child process keeping the
+# link's interrupt CPU awake (serve.toml server.link_spin_ms, server/link.py SpinReader): the next call starts without a
+# wake-up from idle. C–D 12-31 served prose (call_trace, bench_lite cap 1024; results/runs/2026-12-31-m5f-srv): rank 0's
+# wait for rank 1 at each round's first collective, mean — x4 1.53 (reader thread + queue) → 0.61 (spin) → 0.02 ms
+# (spin + child; spin vs spin + child on the same rounds: 81.27 → 80.65 ms, 96.5 → 97.5 tok/s); x1 0.92 → 0.16 ms,
+# rounds 47.30 → 46.24 ms, 41.9 → 42.9 tok/s. Same calls, same tokens
+link_spin_ms = 20
 # a planned checkpoint inside a prompt fill is saved inside it (serve.toml server.checkpoint_inside; the binding's
 # fill_ckpt, at a multiple of 64 — the indexer keys' 64-token rows — every GDP core call split there, its state copied
 # between the pieces, same bits) instead of ending the fill there: a cold prompt's 8192-row chunk is no longer cut at
@@ -83,6 +90,15 @@ first_round_first = true
 slots = 16
 kv_pool_gib = 9
 memory_free_gib = 6
+# prompt rows per prefill step (common serve.toml 8192): 12,288 — with P4821 pf_arena (prompt steps' phase buffers in
+# one arena) and P4822 pf_lanes_2k (lanes of 2,048 rows: 6 at this chunk). A–B 12-31 (results/runs/2026-12-30-m5f-pfarc/A
+# c2, one load, the same 24,576 tokens from position 0, medians): 3 × 8,192 8,368 ms · 2 × 12,288 8,037 · 16,384 + 8,192
+# 8,031 — per 8,192 tokens 2,789 → 2,679 (−110, −4 %); the last-row logits equal in every chunking (the same bits:
+# golden unchanged). Memory a rank against 8,192 without the arena: +0.48 GiB (step buffers +0.16, MoE scratch +0.24,
+# FITQ workspace +0.08) — under the 0.83 GiB A–B holds above the 9 GiB cap: the pool stays 9 GiB ≈ 2.22M (C–D, whose
+# pool is the room already: 8.0 → ~7.5 GiB ≈ 1.85M). 16,384 is ~60 ms per 8,192 tokens faster again on long prompts
+# (16,384 @0 5,219 ms = 2,609 per 8,192) but takes +1.72 GiB: pool ≈ 2.00M on A–B, ≈ 1.54M on C–D
+chunk = 12288
 
 [model]
 # The model's own section (server/model.py init_extra → the engine's cfg.extra).

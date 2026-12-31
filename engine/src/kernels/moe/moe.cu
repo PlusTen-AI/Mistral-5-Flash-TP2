@@ -38,7 +38,11 @@
 // no value depends on them.
 #include "kernels/moe/moe.h"
 
+#include <cuda.h>  // (P4831: CUtensorMap)
+
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <cstdio>
 #include <type_traits>
 #include <utility>
@@ -138,6 +142,57 @@ __device__ __forceinline__ void st4(bf16* p, const float (&v)[4]) {  // one roun
   const __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
   *reinterpret_cast<uint2*>(p) = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
 }
+__device__ __forceinline__ uint32_t bf2u(float x, float y) {  // bf16(x), bf16(y) — one rounding each
+  const __nv_bfloat162 h = __floats2bfloat162_rn(x, y);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// ---- y, the expert outputs by pair [P][1536] (P4845 moe_y_bf16): bf16 — the official form, FlashInfer 0.7.6.post1's
+// GEMM2 out_dtype bf16 (fused_moe.py _intermediate_c_dtype: y = bf16(acc), unweighted) that its deterministic finalize
+// moe_unpermute reads — or fp32 (off: the base). The scratch's buffer with its call-uniform dtype (bf); YAt an element
+// offset into it (a.y + o, as a float pointer's arithmetic: every site's offsets the same in either dtype).
+struct YBuf {
+  void* p;
+  int bf;
+};
+struct YAt {
+  void* p;
+  size_t o;
+  int bf;
+};
+__host__ __device__ __forceinline__ YAt operator+(const YBuf b, size_t o) { return YAt{b.p, o, b.bf}; }
+__host__ __device__ __forceinline__ YAt operator+(const YAt a, size_t o) { return YAt{a.p, a.o + o, a.bf}; }
+__device__ __forceinline__ void st4(const YAt y, const float (&v)[4]) {
+  if (y.bf) st4(static_cast<bf16*>(y.p) + y.o, v);
+  else st4(static_cast<float*>(y.p) + y.o, v);
+}
+__device__ __forceinline__ void st2(const YAt y, float a, float b) {
+  if (y.bf) *reinterpret_cast<uint32_t*>(static_cast<bf16*>(y.p) + y.o) = bf2u(a, b);
+  else *reinterpret_cast<float2*>(static_cast<float*>(y.p) + y.o) = make_float2(a, b);
+}
+__device__ __forceinline__ void st16(const YAt y, const float (&v)[16]) {  // 16 consecutive values
+  if (y.bf) {
+    uint4* q = reinterpret_cast<uint4*>(static_cast<bf16*>(y.p) + y.o);
+    q[0] = make_uint4(bf2u(v[0], v[1]), bf2u(v[2], v[3]), bf2u(v[4], v[5]), bf2u(v[6], v[7]));
+    q[1] = make_uint4(bf2u(v[8], v[9]), bf2u(v[10], v[11]), bf2u(v[12], v[13]), bf2u(v[14], v[15]));
+  } else {
+    float4* q = reinterpret_cast<float4*>(static_cast<float*>(y.p) + y.o);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+  }
+}
+// 4 values past L1 (bf16 widened exactly)
+__device__ __forceinline__ float4 ld4cg(const YAt y) {
+  if (!y.bf) return __ldcg(reinterpret_cast<const float4*>(static_cast<const float*>(y.p) + y.o));
+  const uint2 u = __ldcg(reinterpret_cast<const uint2*>(static_cast<const bf16*>(y.p) + y.o));
+  return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16),
+                     __uint_as_float(u.y & 0xffff0000u));
+}
+// the combine's step of slot k (P4845: the official deterministic finalize, moe_unpermute — slot 0 an fp32 multiply,
+// later slots an fp32 fma, in slot order; off: the base's fma from +0 at every slot)
+__device__ __forceinline__ float comb_step(bool mul0, int k, float wk, float d, float acc) {
+  return mul0 && k == 0 ? __fmul_rn(wk, d) : __fmaf_rn(wk, d, acc);
+}
 
 // ---- the act: FlashInfer's non-gated ClampedRelu2, limit 16 (moe.h) — kernels/expert/lat_a8.cuh CRelu2Fi<16>, the same
 // instructions (copied: this file keeps kernels/gemm out). 1/16, · 16 and 2·x exact; the rest one rounding each.
@@ -184,8 +239,8 @@ __device__ __forceinline__ void up_finish(float (&v)[4], int lane, const half* s
   fwht128(o, lane);
   *reinterpret_cast<uint2*>(xd + 4 * lane) = pack_h4(o);
 }
-// down epilogue of one row's 128-block: d = H128(acc) · 2^-3.5 · svh2 → y (fp32)
-__device__ __forceinline__ void dn_finish(float (&v)[4], int lane, const half* svd, float* y) {
+// down epilogue of one row's 128-block: d = H128(acc) · 2^-3.5 · svh2 → y (fp32, or P4845 bf16: one rounding)
+__device__ __forceinline__ void dn_finish(float (&v)[4], int lane, const half* svd, const YAt y) {
   fwht128(v, lane);
   float sv[4];
   load4(svd + 4 * lane, sv);
@@ -205,7 +260,7 @@ __device__ __forceinline__ void up_finish_fq(float (&v)[4], int lane, const floa
   scale4(v, f1 + 4 * lane);
   up_finish(v, lane, so1, si2, xd);
 }
-__device__ __forceinline__ void dn_finish_fq(float (&v)[4], int lane, const float* f2, const half* so2, float* y) {
+__device__ __forceinline__ void dn_finish_fq(float (&v)[4], int lane, const float* f2, const half* so2, const YAt y) {
   scale4(v, f2 + 4 * lane);
   dn_finish(v, lane, so2, y);
 }
@@ -489,7 +544,7 @@ struct ExpArgs {
   const int* ids;      // [P] the caller's expert ids (slot order)
   half* xh;            // [xr][1536] the up operand of a member range (xtok: [M][1536], a token's row)
   half* xd;            // [xr][3584] the down operand of a member range (a row's first n_e)
-  float* y;            // [P][1536] the expert outputs by pair
+  YBuf y;              // [P][1536] the expert outputs by pair (fp32, or P4845 bf16)
   int pf = 0;          // P4685 moe_dec_l2pf: the FITQ decode GEMMs' L2 prefetch (gemm_dec)
   int xtok;            // a FITQ layer's A16 prompt chunk: xh by token (k_rot_t — the layer's one σ_in1: a token's
                        // members have the same operand row), read by k_fpf's up at the member's token
@@ -646,9 +701,10 @@ __device__ __forceinline__ void comb_tail(const ExpArgs& a, DecSm& sm, int nb) {
       const int e = a.ids[size_t(t) * kTK + k];
       if (e < 0 || e >= kNE) continue;
       const float wk = a.cw[size_t(t) * kTK + k];
-      const float4 d = __ldcg(reinterpret_cast<const float4*>(a.y + (size_t(t) * kTK + k) * kLat + c));
-      acc[0] = __fmaf_rn(wk, d.x, acc[0]), acc[1] = __fmaf_rn(wk, d.y, acc[1]);
-      acc[2] = __fmaf_rn(wk, d.z, acc[2]), acc[3] = __fmaf_rn(wk, d.w, acc[3]);
+      const float4 d = ld4cg(a.y + (size_t(t) * kTK + k) * kLat + c);
+      const bool m0 = a.y.bf;  // (P4845: slot 0 multiplied)
+      acc[0] = comb_step(m0, k, wk, d.x, acc[0]), acc[1] = comb_step(m0, k, wk, d.y, acc[1]);
+      acc[2] = comb_step(m0, k, wk, d.z, acc[2]), acc[3] = comb_step(m0, k, wk, d.w, acc[3]);
     }
     if (a.cf32) st4(static_cast<float*>(a.cout) + size_t(t) * a.cld + c, acc);
     else st4(static_cast<bf16*>(a.cout) + size_t(t) * a.cld + c, acc);
@@ -1967,11 +2023,7 @@ __global__ void __launch_bounds__(fq8::NTH, 1) k_fq8(const ExpArgs a, const int2
 #pragma unroll
         for (int e = 0; e < 16; ++e) v[e] = __fmul_rn(__fmul_rn(v[e], kHad), sgn(s2, e));
         if (m >= 0) {
-          float* yr = a.y + size_t(pr) * kLat + col + 16 * p8;
-#pragma unroll
-          for (int qd = 0; qd < 4; ++qd)
-            *reinterpret_cast<float4*>(yr + 4 * qd) =
-                make_float4(v[4 * qd], v[4 * qd + 1], v[4 * qd + 2], v[4 * qd + 3]);
+          st16(a.y + size_t(pr) * kLat + col + 16 * p8, v);
         }
       }
     }
@@ -2071,6 +2123,17 @@ __device__ __forceinline__ uint32_t hbits(const uint4 (&h)[2], int e) {
   const uint32_t w = (e & 7) < 2 ? q.x : (e & 7) < 4 ? q.y : (e & 7) < 6 ? q.z : q.w;
   return (e & 1) ? w >> 16 : w & 0xffffu;
 }  // the blocks ahead a copier requests into L2 (it runs ≤ 1.25 blocks ahead of the consumers)
+// P4831 moe_fq8_tma: the down's A rows of a k32 stage (an item's member rows, consecutive in xd) by one 2-D tensor copy
+// (box 32 B × 128 rows, 32-byte swizzle = the stage's layout: 16-byte half pp of row r at pp ^ ((r >> 2) & 1)) on the
+// stage's full barrier (its bytes expected by the issuing copier before its own arrive)
+__device__ __forceinline__ void mb_expect(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;\n" ::"r"(latent::sm(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma2d(void* dst, const CUtensorMap* m, int x, int y, uint64_t* bar) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
+               ::"r"(latent::sm(dst)), "l"(m), "r"(x), "r"(y), "r"(latent::sm(bar))
+               : "memory");
+}
 }  // namespace fq8t
 
 // k_fq8t's consumer main loop over a tile's nkb blocks (k32 stages; ring position b / ph and the block count gb carried
@@ -2162,7 +2225,8 @@ __device__ __forceinline__ void fq8t_loop(int nkb, unsigned char* smem, uint64_t
 template <bool UP>
 __global__ void __launch_bounds__(fq8t::NTH, 1) k_fq8t(const ExpArgs a, const int2 mr, const int* __restrict__ rw,
                                                        int j, const int* __restrict__ toff, const int* __restrict__ tl,
-                                                       int* __restrict__ ctr) {
+                                                       int* __restrict__ ctr, const __grid_constant__ CUtensorMap tmx,
+                                                       int tma) {
   using namespace fq8t;
   using fq8::TQ;
   constexpr int K2 = kMoeFq3p5;
@@ -2324,9 +2388,14 @@ __global__ void __launch_bounds__(fq8t::NTH, 1) k_fq8t(const ExpArgs a, const in
             cp16(sb + A_ST + pt * 16, wq, true);
             if (b1) cp16(sb + A_ST + (pt + NPC) * 16, wq + NPC * 4, true);
             const int ko = kb * 128 + qq * 32;
+            if (!UP && tma) {  // P4831: the 128 rows from the item's first member row (past the range: zeros; past the
+              // item: the next rows — computed, never stored)
+              if (pt == 0) mb_expect(&full[b], A_ST), tma2d(sb, &tmx, ko, q.it.y - mr.x, &full[b]);
+            } else {
 #pragma unroll
-            for (int i = 0; i < 3; ++i)
-              if (fa[i]) cp16(sb + da[i], pa[i] + ko, fa[i] == 1);
+              for (int i = 0; i < 3; ++i)
+                if (fa[i]) cp16(sb + da[i], pa[i] + ko, fa[i] == 1);
+            }
             if (qq == 0) {  // the block's scales (entry gb % 2: block gb − 2 is consumed — its last stage waited above)
 #pragma unroll
               for (int i = 0; i < 2; ++i)
@@ -2460,11 +2529,7 @@ __global__ void __launch_bounds__(fq8t::NTH, 1) k_fq8t(const ExpArgs a, const in
 #pragma unroll
           for (int e = 0; e < 16; ++e) v[e] = __fmul_rn(v[e], k1[e]);
           if (m >= 0) {
-            float* yr = a.y + size_t(pr) * kLat + col + 16 * p8;
-#pragma unroll
-            for (int qd = 0; qd < 4; ++qd)
-              *reinterpret_cast<float4*>(yr + 4 * qd) =
-                  make_float4(v[4 * qd], v[4 * qd + 1], v[4 * qd + 2], v[4 * qd + 3]);
+            st16(a.y + size_t(pr) * kLat + col + 16 * p8, v);
           }
         }
       }
@@ -2538,10 +2603,20 @@ __global__ void __launch_bounds__(fq8t::NTH, 1) k_fq8t(const ExpArgs a, const in
   pdl_trigger();
 }
 
+// ---- P4843 moe_fqr: row-owner warps on decoded weights in shared memory (moe_fqr.cuh) ------------------------------
+#include "kernels/moe/moe_fqr.cuh"
+#ifdef M5F_MOE_PROF
+constexpr int FQR_PSM = fqr::PSM;  // (the profiling build's counters past SMEM)
+#else
+constexpr int FQR_PSM = 0;
+#endif
+
 // ---- combine: CTA = a row, thread = 4 columns: fma chain over the 10 slots in slot order from 0 (Nano k_combine) -----
-// (waits for the down; no early trigger: the model's next launch sees a finished kernel)
-template <class OutT>
-__global__ void __launch_bounds__(kLat / 4) k_comb(const float* __restrict__ y, const int* __restrict__ ids,
+// (waits for the down; no early trigger: the model's next launch sees a finished kernel). YB (P4845 moe_y_bf16): y bf16
+// and the official deterministic finalize (FlashInfer moe_unpermute): slot 0 an fp32 multiply, the later slots fp32 fma
+// in slot order, one rounding — a skipped slot 0 (id outside [0, 512)) leaves +0 for the fma of the next, as there
+template <class OutT, bool YB>
+__global__ void __launch_bounds__(kLat / 4) k_comb(const void* __restrict__ y, const int* __restrict__ ids,
                                                    const float* __restrict__ w, OutT* __restrict__ out, int ld) {
   pdl_wait();
   const int t = blockIdx.x, c = 4 * threadIdx.x;
@@ -2552,9 +2627,10 @@ __global__ void __launch_bounds__(kLat / 4) k_comb(const float* __restrict__ y, 
     if (e < 0 || e >= kNE) continue;  // left out of the plan: no output
     const float wk = w[size_t(t) * kTK + k];
     float d[4];
-    load4(y + (size_t(t) * kTK + k) * kLat + c, d);
+    if constexpr (YB) load4(static_cast<const bf16*>(y) + (size_t(t) * kTK + k) * kLat + c, d);
+    else load4(static_cast<const float*>(y) + (size_t(t) * kTK + k) * kLat + c, d);
 #pragma unroll
-    for (int q = 0; q < 4; ++q) acc[q] = __fmaf_rn(wk, d[q], acc[q]);
+    for (int q = 0; q < 4; ++q) acc[q] = comb_step(YB, k, wk, d[q], acc[q]);
   }
   st4(out + size_t(t) * ld + c, acc);
 }
@@ -2603,6 +2679,26 @@ __global__ void __launch_bounds__(256) k_wprime(const uint32_t* __restrict__ buf
 }
 
 // ---- host helpers ----------------------------------------------------------------------------------------------------
+// P4831: the down's operand rows of a member range as a 2-D u8 tensor (xd's memory: rows of kD8Row bytes, the int8
+// bytes first), rows = the range's members, box 32 B × 128 rows, 32-byte swizzle; false: the driver refused it
+bool xd_map(CUtensorMap* m, const void* xd, int rows) {
+  static void* fn = nullptr;
+  if (!fn) {
+    cudaDriverEntryPointQueryResult q;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+        q != cudaDriverEntryPointSuccess)
+      fn = nullptr;
+    if (!fn) return false;
+  }
+  using Enc = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                           const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                           CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+  const cuuint64_t dims[2] = {cuuint64_t(kNi), cuuint64_t(std::max(rows, 1))}, strides[1] = {cuuint64_t(kD8Row)};
+  const cuuint32_t box[2] = {32, cuuint32_t(fq8t::R)}, es[2] = {1, 1};
+  return reinterpret_cast<Enc>(fn)(m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(xd), dims, strides, box, es,
+                                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_32B,
+                                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
 template <class... P, class... A>
 void launch(void (*k)(P...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A&&... args) {
   cudaLaunchAttribute at[1];
@@ -2643,7 +2739,8 @@ struct MoeScratch {
   int* info = nullptr;     // [4]
   half* xh = nullptr;      // [xr][1536]
   half* xd = nullptr;      // [xr][3584]
-  float* y = nullptr;      // [P][1536]
+  void* y = nullptr;       // [P][1536] fp32, or bf16 (P4845 on at the scratch's making: yb 2)
+  int yb = 4;              // y's bytes an element
   int* rw = nullptr;       // P2985: the ranges' item windows [nmax + 1] (info + 4: one allocation)
   int nmax = 0;            // member ranges of the largest call
   uint8_t* q8 = nullptr;   // FITQ A8 dec kind (made when moe_fitq_a8 is on at moe_scratch): [xr][kQ8Row]
@@ -2651,6 +2748,11 @@ struct MoeScratch {
   int* tl = nullptr;       //   the k_fq8 launches' counters [2 nmax]
   int* ctr = nullptr;
   int* cctr = nullptr;     // P4902: the dec kind's combine counters [kMoeDecMax][kLat / 256] (0 between calls)
+  // moe_scratch_ext (model.cc P4821's prompt arena): xh / xd / y of a decode-kind call in these (own, kMoeDecMax rows),
+  // a prompt call's in the caller's memory while moe_scratch_ext set it
+  bool ext = false;
+  half *oxh = nullptr, *oxd = nullptr;
+  void* oy = nullptr;
 };
 
 // ---------------------------------------------------------------------------------------------------------- weights
@@ -2773,6 +2875,9 @@ bool g_fitq_a8_pf = false;  // moe_fitq_a8_prefill (server.fitq_act "a8_prefill"
 void moe_fitq_a8(bool on) { g_fitq_a8 = on; }
 // (P4863 fitq_dec_a8: the dec kind's A8 scratch also when the patch is on at the scratch's making)
 bool dec_a8_any() { return g_fitq_a8 || patch::on(patch::fitq_dec_a8); }
+// P4845 moe_y_bf16 (read when the scratch is made): y's bytes an element — bf16 2 (a call with P4845 off over such a
+// scratch fails: the fp32 form needs twice the bytes), fp32 4 (either form at a call)
+static size_t y_bytes() { return patch::on(patch::moe_y_bf16) ? 2 : 4; }
 void moe_fitq_a8_prefill(bool on) { g_fitq_a8_pf = on; }
 namespace {
 // xh / xd rows: every member of a dec call (≤ 10 × 128: its up and down read them in one launch each); a prompt chunk's
@@ -2781,7 +2886,24 @@ namespace {
 // over such a scratch: ranges of ≤ kXRange in its first rows
 int xr_cap() { return patch::on(patch::moe_pf_xr16k) ? 2 * kXRange : kXRange; }
 int x_rows(int max_rows, int cap) { return std::max(kTK * std::min(max_rows, kMoeDecMax), std::min(kTK * max_rows, cap)); }
-int x_rows(int max_rows) { return x_rows(max_rows, xr_cap()); }
+// P4981 pf_lane_fit (read when the scratch is made, with P2991): a scratch whose rows pass a whole number k of P2991's
+// ranges by at most kXFit members (a LAST step's 8,192 + 1 … 64 rows: 10 members a row) holds ⌈10 · max_rows / k⌉
+// members a range — k ranges at such a step, not k + 1 (82,240 members at 8,224 rows: 5 × 16,448, not 6 × ~13,707);
+// at most 1,280 more xh / xd rows (12.5 MiB); ranges are an integer partition: same bits
+constexpr int kXFit = 1280;
+int x_rows(int max_rows) {
+  const int cap = xr_cap(), P = kTK * max_rows;
+  if (cap == 2 * kXRange && patch::on(patch::pf_lane_fit) && P > cap) {
+    const int k = P / cap;
+    if (P - k * cap <= kXFit) return x_rows(max_rows, (cdiv(P, k) + 63) / 64 * 64);
+  }
+  return x_rows(max_rows, cap);
+}
+// the member range a prompt chunk's call takes (P2991: the scratch's; off: kXRange; P4981 off: at most P2991's)
+int x_call(const MoeScratch* sc) {
+  if (!patch::on(patch::moe_pf_xr16k)) return std::min(sc->xr, kXRange);
+  return patch::on(patch::pf_lane_fit) ? sc->xr : std::min(sc->xr, 2 * kXRange);
+}
 int max_items(int M, bool dec) {  // ≥ Σ_e ⌈count_e / R⌉ (launch grids; CTAs past info[0] return)
   const int P = M * kTK, R = dec ? kRowsDec : kRowsPf;
   return std::min(P, P / R + std::min(P, kNE));
@@ -2798,9 +2920,15 @@ void pfs_attr();  // (P2987: below)
 size_t moe_scratch_bytes(int max_rows) {
   const size_t P = size_t(max_rows) * kTK, X = size_t(x_rows(max_rows));
   return P * 4 + size_t(kMoeDecMax) * (kLat / 256) * 4 + size_t(kPlanPC) * kNE * 4 + (P + kNE) * sizeof(int4) + 16 + size_t(max_ranges(max_rows) + 1) * 4 +
-         X * (kLat + kNi) * 2 + P * kLat * 4 + (dec_a8_any() ? X * kQ8Row : 0) + tile_bytes(max_rows);
+         X * (kLat + kNi) * 2 + P * kLat * y_bytes() + (dec_a8_any() ? X * kQ8Row : 0) + tile_bytes(max_rows);
 }
-MoeScratch* moe_scratch(int max_rows) {
+// moe_scratch_ext: xh, xd, y of a scratch for max_rows rows at 256-byte offsets in one block — off[3], → its bytes
+size_t moe_scratch_ext_bytes(int max_rows, size_t* off) {
+  const size_t X = size_t(x_rows(max_rows)), P = size_t(max_rows) * kTK, a = 255;
+  off[0] = 0, off[1] = (X * kLat * 2 + a) & ~a, off[2] = off[1] + ((X * kNi * 2 + a) & ~a);
+  return off[2] + ((P * kLat * y_bytes() + a) & ~a);
+}
+MoeScratch* moe_scratch(int max_rows, bool ext) {
   if (max_rows < 1) qlog::fail("moe", "scratch for %d rows", max_rows);
   auto* s = new MoeScratch;
   s->max_rows = max_rows;
@@ -2820,9 +2948,14 @@ MoeScratch* moe_scratch(int max_rows) {
   s->nmax = max_ranges(max_rows);
   CUDA_CHECK(cudaMalloc(&s->info, 16 + size_t(s->nmax + 1) * 4));  // info [4] + P2985's rw [nmax + 1]
   s->rw = s->info + 4;
-  CUDA_CHECK(cudaMalloc(&s->xh, size_t(s->xr) * kLat * 2));
-  CUDA_CHECK(cudaMalloc(&s->xd, size_t(s->xr) * kNi * 2));
-  CUDA_CHECK(cudaMalloc(&s->y, P * kLat * 4));
+  // (ext: the own xh / xd / y at a decode-kind call's size — its members ≤ kTK · kMoeDecMax rows of each)
+  const size_t xo = ext ? size_t(kTK) * std::min(max_rows, kMoeDecMax) : size_t(s->xr);
+  const size_t po = ext ? size_t(kTK) * std::min(max_rows, kMoeDecMax) : P;
+  CUDA_CHECK(cudaMalloc(&s->xh, xo * kLat * 2));
+  CUDA_CHECK(cudaMalloc(&s->xd, xo * kNi * 2));
+  s->yb = int(y_bytes());
+  CUDA_CHECK(cudaMalloc(&s->y, po * kLat * s->yb));
+  s->ext = ext, s->oxh = s->xh, s->oxd = s->xd, s->oy = s->y;
   if (dec_a8_any()) CUDA_CHECK(cudaMalloc(&s->q8, size_t(s->xr) * kQ8Row));  // (the dec kind's A8; prompt: xh / xd)
   {
     const size_t ni = size_t(max_items(max_rows, false));
@@ -2834,16 +2967,29 @@ MoeScratch* moe_scratch(int max_rows) {
 void moe_scratch_free(MoeScratch* s) {
   if (!s) return;
   cudaFree(s->members), cudaFree(s->hist), cudaFree(s->items), cudaFree(s->info), cudaFree(s->cctr);
-  cudaFree(s->xh), cudaFree(s->xd), cudaFree(s->y);
+  cudaFree(s->oxh), cudaFree(s->oxd), cudaFree(s->oy);  // (the own ones: moe_scratch_ext's are the caller's)
   if (s->q8) cudaFree(s->q8);
   cudaFree(s->toff);
   delete s;
 }
-MoeView moe_view(const MoeScratch* s) { return MoeView{s->members, s->items, s->info, s->xh, s->xd, s->y, s->xr}; }
+void moe_scratch_ext(MoeScratch* s, void* base) {
+  if (!s->ext) qlog::fail("moe", "moe_scratch_ext: a scratch made without ext");
+  if (!base) {
+    s->xh = s->oxh, s->xd = s->oxd, s->y = s->oy;
+    return;
+  }
+  size_t off[3];
+  moe_scratch_ext_bytes(s->max_rows, off);
+  uint8_t* b = static_cast<uint8_t*>(base);
+  s->xh = reinterpret_cast<half*>(b + off[0]), s->xd = reinterpret_cast<half*>(b + off[1]), s->y = b + off[2];
+}
+MoeView moe_view(const MoeScratch* s) {
+  return MoeView{s->members, s->items, s->info, s->xh, s->xd, s->y, s->xr, s->yb == 2 || patch::on(patch::moe_y_bf16)};
+}
 void moe_scratch_poison(MoeScratch* s, cudaStream_t st) {
   CUDA_CHECK(cudaMemsetAsync(s->xh, 0xff, size_t(s->xr) * kLat * 2, st));
   CUDA_CHECK(cudaMemsetAsync(s->xd, 0xff, size_t(s->xr) * kNi * 2, st));
-  CUDA_CHECK(cudaMemsetAsync(s->y, 0xff, size_t(s->max_rows) * kTK * kLat * 4, st));
+  CUDA_CHECK(cudaMemsetAsync(s->y, 0xff, size_t(s->max_rows) * kTK * kLat * s->yb, st));
 }
 
 // ---------------------------------------------------------------------------------------------------------- calls
@@ -2889,6 +3035,8 @@ void pfs_attr() {  // P2987's down: 48 KiB dynamic + the static rows is past the
     CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, fq8::SMEM));
   for (auto f : {k_fq8t<true>, k_fq8t<false>})  // (P4813)
     CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, fq8t::SMEM));
+  for (auto f : {k_fqr<true>, k_fqr<false>})  // (P4843)
+    CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, fqr::SMEM + FQR_PSM));
 }
 
 template <class OutT>
@@ -2936,8 +3084,16 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
   a.suh1 = E->suh1, a.svh1 = E->svh1, a.suh2 = E->suh2, a.svh2 = E->svh2;
   a.f1 = E->f1, a.f2 = E->f2;
   a.items = sc->items, a.info = sc->info, a.members = sc->members, a.ids = ids;
-  a.xh = sc->xh, a.xd = sc->xd, a.y = sc->y;
+  const int ybf = patch::on(patch::moe_y_bf16) ? 1 : 0;  // P4845
+  if (!ybf && sc->yb < 4) qlog::fail("moe", "experts: P4845 moe_y_bf16 off over a scratch made with it on (bf16 y)");
+  a.xh = sc->xh, a.xd = sc->xd, a.y = YBuf{sc->y, ybf};
   a.pf = dec && patch::on(patch::moe_dec_l2pf) ? 1 : 0;
+#if defined(M5F_MOE_PROF) || defined(M5F_FQR_KO)
+  if (!dec) {  // (test builds) k_fqr's knockouts (M5F_FQR_KO, timing only)
+    static const int ko = std::getenv("M5F_FQR_KO") ? std::atoi(std::getenv("M5F_FQR_KO")) : 0;
+    a.pf = ko;
+  }
+#endif
   const int items = max_items(M, dec);
   bool comb_in_down = false;  // (P4902)
   // a FITQ layer's A16 prompt chunk: xh by token, rotated once before the member ranges (k_rot_t; the ranges' up reads
@@ -2959,7 +3115,7 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
     // the prompt kind: the token rows once, the tile table, then the member ranges (P2991's size, P2985's windows as
     // the A16 path), each range's up and down on persistent grids (a CTA an SM)
     if (sg & 2) launch(k_rq8_t, dim3(M), dim3(128), 0, s, z, ldz, a, M);
-    const int xr = patch::on(patch::moe_pf_xr16k) ? sc->xr : std::min(sc->xr, kXRange);
+    const int xr = x_call(sc);  // (P2991, P4981)
     const int n = cdiv(P, xr);
     const bool win = n > 1 && n <= sc->nmax && patch::on(patch::moe_pf_win);
     if (n > sc->nmax) qlog::fail("moe", "A8 prompt chunk: %d member ranges > %d", n, sc->nmax);
@@ -2969,21 +3125,31 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
     CUDA_CHECK(cudaGetLastError());
     const int* rw = win ? sc->rw : nullptr;
     const bool ts = patch::on(patch::moe_fq8_ts);  // P4813: k_fq8t (P4814: its grid one SM short)
+    const bool fr = patch::on(patch::moe_fqr);     // P4843: k_fqr's up (P4814's grid)
+    const bool frd = patch::on(patch::moe_fqr_dn);  // P4844: k_fqr's down (either up's xd rows: the same bytes)
     const int gt = patch::on(patch::moe_fq8_res) ? std::max(1, g_nsm - 1) : g_nsm;
     for (int j = 0; j < n; ++j) {
       const int2 mr = make_int2(int(long(P) * j / n), int(long(P) * (j + 1) / n));
       if (!(sg & 4)) {
+      } else if (fr) {
+        launch(k_fqr<true>, dim3(gt), dim3(fqr::NTH), size_t(fqr::SMEM + FQR_PSM), s, a, mr, rw, j, (const int*)sc->toff,
+               (const int*)sc->tl, sc->ctr + 2 * j);
       } else if (ts) {
         launch(k_fq8t<true>, dim3(gt), dim3(fq8t::NTH), size_t(fq8t::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
-               (const int*)sc->tl, sc->ctr + 2 * j);
+               (const int*)sc->tl, sc->ctr + 2 * j, CUtensorMap{}, 0);
       } else {
         launch(k_fq8<true>, dim3(g_nsm), dim3(fq8::NTH), size_t(fq8::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
                (const int*)sc->tl, sc->ctr + 2 * j);
       }
       if (!(sg & 8)) {
-      } else if (ts) {
-        launch(k_fq8t<false>, dim3(gt), dim3(fq8t::NTH), size_t(fq8t::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
+      } else if (frd) {
+        launch(k_fqr<false>, dim3(gt), dim3(fqr::NTH), size_t(fqr::SMEM + FQR_PSM), s, a, mr, rw, j, (const int*)sc->toff,
                (const int*)sc->tl, sc->ctr + 2 * j + 1);
+      } else if (ts) {
+        CUtensorMap tm{};  // P4831: the down's rows by tensor copies (the driver's map of this range's xd rows)
+        const int tma = patch::on(patch::moe_fq8_tma) && xd_map(&tm, a.xd, mr.y - mr.x) ? 1 : 0;
+        launch(k_fq8t<false>, dim3(gt), dim3(fq8t::NTH), size_t(fq8t::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
+               (const int*)sc->tl, sc->ctr + 2 * j + 1, tm, tma);
       } else {
         launch(k_fq8<false>, dim3(g_nsm), dim3(fq8::NTH), size_t(fq8::SMEM), s, a, mr, rw, j, (const int*)sc->toff,
                (const int*)sc->tl, sc->ctr + 2 * j + 1);
@@ -3004,7 +3170,7 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
     // member ranges that fit xh / xd (an integer partition: every member's chains are the same in any range); a range's
     // rot waits on the previous range's down (which waited on its up) before it writes xh. Column block fastest: an
     // item's CTAs run together, so its operand rows come from DRAM once (then L2).
-    const int xr = patch::on(patch::moe_pf_xr16k) ? sc->xr : std::min(sc->xr, kXRange);  // (P2991)
+    const int xr = x_call(sc);  // (P2991, P4981)
     const int n = cdiv(P, xr);
     if (n > 1 && n <= sc->nmax && patch::on(patch::moe_pf_win)) {
       // P2985: as below, each range's up / down over its own item window
@@ -3063,7 +3229,10 @@ void experts(const MoeExperts* E, MoeScratch* sc, const bf16* z, int ldz, const 
       }
     }
   }
-  if ((sg & 16) && !comb_in_down) launch(k_comb<OutT>, dim3(M), dim3(kLat / 4), 0, s, (const float*)sc->y, ids, w, part, ld);
+  if ((sg & 16) && !comb_in_down) {
+    if (ybf) launch(k_comb<OutT, true>, dim3(M), dim3(kLat / 4), 0, s, (const void*)sc->y, ids, w, part, ld);
+    else launch(k_comb<OutT, false>, dim3(M), dim3(kLat / 4), 0, s, (const void*)sc->y, ids, w, part, ld);
+  }
 }
 }  // namespace
 
@@ -3133,6 +3302,53 @@ void moe_test_stages(int mask) {
         std::printf("NPR %d: tiles %.0f · loop %.0f · full-wait %.0f a tile%s", k + 1, double(hn[u][2][k]) / 8.0,
                     hn[u][0][k] / tn, hn[u][1][k] / tn, k < 3 ? " | " : "\n");
       }
+    }
+    static bool probed = false;  // (once) the IMMA rate: cycles an m16n8k32 s8 a sub-partition
+    if (!probed) {
+      probed = true;
+      int* o = nullptr;
+      unsigned long long* cy = nullptr;
+      CUDA_CHECK(cudaMalloc(&o, 4));
+      CUDA_CHECK(cudaMalloc(&cy, 8));
+      const int it = 4096;
+      auto run = [&](auto k, int nch, int nw) {
+        CUDA_CHECK(cudaMemset(cy, 0, 8));
+        k<<<g_nsm ? g_nsm : 48, 32 * nw>>>(it, o, cy);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        unsigned long long c = 0;
+        CUDA_CHECK(cudaMemcpy(&c, cy, 8, cudaMemcpyDeviceToHost));
+        const double warps = double(g_nsm ? g_nsm : 48) * nw, per_warp = double(c) / warps;
+        std::printf("[immaprobe] %d warps a CTA (%d a sub-partition), %d chains a warp: %.1f cycles an IMMA a sub-partition\n",
+                    nw, nw / 4, nch, per_warp / (double(it) * nch * (nw / 4.0)));
+      };
+      run(fqr::k_immaprobe<4>, 4, 4), run(fqr::k_immaprobe<4>, 4, 8);
+      std::printf("[immaprobe] (next two: the main loop's operands — 4 A quads × 16 B pairs, 4 chains)\n");
+      run(fqr::k_immaprobe2, 16, 4), run(fqr::k_immaprobe2, 16, 8);
+      cudaFree(o), cudaFree(cy);
+    }
+    {  // P4843 k_fqr
+      unsigned long long hr[2][fqr::PQ], hq[2][2][8];
+      CUDA_CHECK(cudaMemcpyFromSymbol(hr, fqr::g_fqrp, sizeof(hr)));
+      CUDA_CHECK(cudaMemcpyFromSymbol(hq, fqr::g_fqrn, sizeof(hq)));
+      for (int u = 1; u >= 0; --u) {
+        if (!hr[u][15]) continue;
+        const double n = double(hr[u][15]), na = double(hr[u][4] ? hr[u][4] : 1);
+        std::printf("[fqrprof] %s CTA %.0f cyc · consumers (sums a CTA over active warps / 8): tile-wait %.0f · loop %.0f "
+                    "(operand + fragment waits %.0f, fragment %.0f) · epilogue %.0f · active warp-tiles %.0f · blocks/tile %.1f · inactive turns %.0f · "
+                    "decoders (a warp): packed waits %.0f · slot waits %.0f · busy %.0f · blocks %.0f · producer: packed-slot "
+                    "waits %.0f · tile-slot waits %.0f · take %.0f · operands: slot waits %.0f · busy %.0f\n",
+                    u ? "up  " : "down", hr[u][14] / n, hr[u][0] / (8 * n), hr[u][1] / (8 * n), hr[u][2] / (8 * n), hr[u][18] / (8 * n),
+                    hr[u][3] / (8 * n), hr[u][4] / n, double(hr[u][5]) / na, hr[u][6] / (8 * n), hr[u][7] / (4 * n),
+                    hr[u][8] / (4 * n), hr[u][9] / (4 * n), hr[u][10] / (4 * n), hr[u][11] / n, hr[u][12] / n, hr[u][13] / n,
+                    hr[u][16] / n, hr[u][17] / n);
+        std::printf("[fqrprof] %s main loop by row tiles r (cycles a warp-tile): ", u ? "up  " : "down");
+        for (int k = 0; k < 8; ++k)
+          std::printf("r%d %.0f (%llu)%s", k + 1, hq[u][1][k] ? double(hq[u][0][k]) / double(hq[u][1][k]) : 0.0, hq[u][1][k],
+                      k < 7 ? " · " : "\n");
+      }
+      const unsigned long long zr[2][fqr::PQ] = {}, zq[2][2][8] = {};
+      CUDA_CHECK(cudaMemcpyToSymbol(fqr::g_fqrp, zr, sizeof(zr)));
+      CUDA_CHECK(cudaMemcpyToSymbol(fqr::g_fqrn, zq, sizeof(zq)));
     }
     std::fflush(stdout);
     const unsigned long long z[2][10] = {};

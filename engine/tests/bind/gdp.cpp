@@ -203,8 +203,19 @@ py::dict shape() {
   return d;
 }
 
+// P4868 (test_delta.py): the log decay g = softplus_g_lb of x [n] (fp32; dt_bias / A [H] of head i % H) — the decode
+// policy (l1p) or the prefill's
+torch::Tensor log_decay(torch::Tensor x, torch::Tensor dtb, torch::Tensor A, bool l1p) {
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kFloat32 && dtb.numel() == A.numel(), "x / dtb / A");
+  auto g = torch::empty_like(x);
+  N::gdp_test_log_decay(x.data_ptr<float>(), dtb.data_ptr<float>(), A.data_ptr<float>(), int(x.numel()), int(A.numel()),
+                        l1p, g.data_ptr<float>(), at::cuda::getCurrentCUDAStream().stream());
+  return g;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("shape", &shape);
+  m.def("log_decay", &log_decay);
   m.def("state_bytes", &sbytes);
   m.def("rec_bytes", &rbytes);
   m.def("set_weights", &set_weights);

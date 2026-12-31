@@ -28,6 +28,33 @@ void relu2c(const bf16* x, long ldx, bf16* y, long ldy, int M, int n, cudaStream
 void r1_apply(const bf16* x, long ldx, int k, const float* z, const float* q, float c, bf16* y, long ldy, int n, int M,
               cudaStream_t s);
 
+// P4827 pf_gdp_a8: rows [M] of x [M][ldx] bf16 as the A8 operand of FITQ linears whose σ_in is sin (in = 128 · k):
+// per row at out + m · ldo (ldo % 16 == 0, ≥ in + 4 · in / 128 + 4) [a: in int8][s: in / 128 fp32][S: fp32] — common
+// kernels/fitq quant_k's operations in its order (xr: FitqModel::a8_xr — rot128f's fp32 x_rot, else rot128's fp16
+// values; quant8 a 128-block a warp, warp w the blocks w, w + 4, …; S by the 32 chains j over the blocks j, j + 32, …
+// from +0, then the xor butterfly 1 … 16): the bytes fitq_linear_n reads as its given operand (FitqOp8) are those of
+// its own quant_k pass. Per row: deterministic, batch-invariant.
+void a8_rows(const bf16* x, long ldx, const half* sin, int in, bool xr, uint8_t* out, long ldo, int M, cudaStream_t s);
+
+// P4861 gdp_owo (prompt lanes, TP2): GDP owner-wo's A8 rows. kGdpOqIn: the whole wo's input (both ranks' 20 heads);
+// a slot (one rank's half of a row) = [a 1280 int8][s 10 fp32][d fp32][pad 4] = 1,328 B; a row = the two slots in rank
+// order, 2,656 B — after gdp_oq8_join the whole wo's FitqOp8 operand [a 2560][s 20][S] (2,644 B) and the dots d0, d1.
+constexpr int kGdpOqIn = 2560;
+constexpr int kGdpOqSlot = (kGdpOqIn / 2 + 4 * (kGdpOqIn / 256) + 8 + 15) / 16 * 16;
+constexpr int kGdpOqRow = 2 * kGdpOqSlot;
+static_assert(kGdpOqSlot == 1328 && kGdpOqRow >= kGdpOqIn + 4 * (kGdpOqIn / 128) + 4 + 8, "gdp_oq8 rows");
+// rows [M] of x [M][ldx] bf16 (this rank's CORE: 1280 columns) → slots at out + m · ldo: a8_rows' a and s for those
+// columns (sin: the whole wo's σ_in at this rank's 1280 — the full call's operand blocks of these columns, the same
+// bits: per block quant_k's operations), d = with z (the ablit correction's z for these columns) k_r1's kind of dot
+// Σ z[k] · x[m][k] (one fixed tree), else 0. Per row: deterministic, batch-invariant
+void gdp_oq8(const bf16* x, long ldx, const half* sin, bool xr, const float* z, uint8_t* out, long ldo, int M,
+             cudaStream_t s);
+// rows [M] at q + m · ldq (ldq ≥ kGdpOqRow, % 16), the two slots → in place the whole operand: a, s in rank order and
+// S as quant_k makes it over the 20 blocks (chain j = fl(s_j · Σa_j) from +0, the xor butterfly 1 … 16), then d0, d1
+void gdp_oq8_join(uint8_t* q, long ldq, int M, cudaStream_t s);
+// the ablit correction of the whole wo on the owner's rows: y[m][j] = bf16(fmaf(−(c · (d0 + d1)), qv[j], y[m][j]))
+void gdp_r1_owo(const uint8_t* q, long ldq, const float* qv, float c, bf16* y, long ldy, int n, int M, cudaStream_t s);
+
 // (test-only, M5F_PROF_ZSTAT: model/layer.cc) the w2 input's exact zeros of M rows × n columns of x [M][ldx] (n a
 // multiple of 128): c[0] += M, c[1] += M · n, c[2] += zero elements (±0), c[3] += all-zero 128-column groups summed over
 // rows, c[4] += groups zero in every row of the call, c[5] += n / 128 (the call's groups) — u64 counters, reads only

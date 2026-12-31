@@ -122,7 +122,7 @@ torch::Tensor wprime(int64_t he, int e, bool down) {
   return out;
 }
 // copies of the scratch after a call over M rows: info [4] (CPU), members [P], items [info[0], 4], xh [rows, 1536] (the
-// first min(members, xr) rows: a dec call's every member), y [P, 1536]
+// first min(members, xr) rows: a dec call's every member), y [P, 1536] (bf16 under P4845 moe_y_bf16, else fp32)
 std::vector<torch::Tensor> view(int64_t hs, int M) {
   const n::MoeView v = n::moe_view(hp<n::MoeScratch>(hs));
   const int64_t P = int64_t(M) * n::kMoeTopK;
@@ -136,7 +136,7 @@ std::vector<torch::Tensor> view(int64_t hs, int M) {
           blob(v.members, {P}, oi),
           blob(v.items, {ni, 4}, oi),
           blob(v.xh, {std::min<int64_t>(nm, v.xr), n::kMoeLatent}, oi.dtype(torch::kFloat16)),
-          blob(v.y, {P, n::kMoeLatent}, oi.dtype(torch::kFloat32))};
+          blob(v.y, {P, n::kMoeLatent}, oi.dtype(v.ybf ? torch::kBFloat16 : torch::kFloat32))};
 }
 torch::Tensor latent_norm(torch::Tensor r, torch::Tensor w) {
   chk(r, torch::kBFloat16), chk(w, torch::kBFloat16);

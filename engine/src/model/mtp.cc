@@ -45,6 +45,7 @@
 #include "kernels/dsa/dsa.h"
 #include "kernels/dsk/dsk.h"
 #include "kernels/exl3/exl3_dense.h"
+#include "kernels/fitq/fitq_dense.h"
 #include "kernels/glue/glue.h"
 #include "kernels/misc/misc.h"
 #include "kernels/moe/moe.h"
@@ -115,12 +116,33 @@ struct Mtp::Impl {
   Lin hq[2], ho[2];
   bool hv = false;
   bf16 *QH = nullptr, *OH = nullptr;  // [S][4096], [S][2816]
-  bool wsp() const { return hv && patch::on(patch::mtp_wsplit); }
+  // P3271 mtp_mx8: the same linears as MXFP8 W8A16 (quantized at load from the pack's BF16 records — kernels/mtp
+  // mx8_quant), in blin … bupl's order, and mwq / mwo's output-row halves (P3242's views of the MXFP8 layout: rows
+  // [0, n/2) are the first n/32 16-row tiles)
+  Lin mlin, mwq, mkv, mwo, miq, msh1, msh2, mdown, mupl, mhq[2], mho[2];
+  bool mhv = false;
+  bool mx() const { return mlin.w && (patch::on(patch::mtp_mx8) || !blin.w); }  // (no NVFP4 copies: MXFP8 always)
+  const Lin& sel(const Lin& b) const {  // b (an NVFP4 / BF16 member above) or, P3271, its MXFP8 copy
+    if (!mx()) return b;
+    const Lin* nv[9] = {&blin, &bwq, &bkv, &bwo, &biq, &bsh1, &bsh2, &bdown, &bupl};
+    const Lin* m8[9] = {&mlin, &mwq, &mkv, &mwo, &miq, &msh1, &msh2, &mdown, &mupl};
+    for (int i = 0; i < 9; i++)
+      if (&b == nv[i]) return *m8[i];
+    return b;
+  }
+  const Lin& qh(int r) const { return mx() ? mhq[r] : hq[r]; }
+  const Lin& oh(int r) const { return mx() ? mho[r] : ho[r]; }
+  bool wsp() const { return (mx() ? mhv : hv) && patch::on(patch::mtp_wsplit); }
+  // P3272 mtp_fq6rr: the target head's code bytes as a row-major copy (common fitq_rows_make, [VH][5632]) and the draft
+  // rows rotated for it (fitq_rotate, [S][5632] fp16)
+  uint8_t* hrows = nullptr;
+  half* XH = nullptr;
   Lin hdn;  // the drafter sidecar's NVFP4 draft head (`output_draft.weight`, this rank's vocabulary half; fp32 logits)
   // P3241 mtp_lrhead: the head's rank-R factor (tools/draft_lowrank.py; M5F_DRAFT_LR=<dir>): lrb [R][5632], lra this
   // rank's [VH][R] (bf16 Lins); per step u = bf16(lrb · g), scores = lra · u, the top kLrK of this rank's part, their
   // logits from hdn's rows (lr_rerank), every other logit −inf
   Lin lra, lrb, lra4;  // (lra4: P3262 mtp_lr4's NVFP4 copy of lra)
+  bool lr_have = false;  // (a factor attached: lra4 alone when P3262 was on at attach — lr_load)
   float* SCR = nullptr;
   int* LRI = nullptr;
   bf16* UB = nullptr;
@@ -202,12 +224,13 @@ struct Mtp::Impl {
   // bf16 out — the fork's BF16 path; x [M][ldx = k] and y [M][n] contiguous at every call site)
   void lx(const QLin& w, const Lin& b, int kind, const bf16* x, int M, int ldx, bf16* y) {
     if (!keep) return x3(w, kind, x, M, ldx, y);
-    if (ldx != b.k) qlog::fail("mtp", "bf16 linear %d×%d: input stride %d", b.n, b.k, ldx);
-    lin_forward(b, x, y, M, st());
+    const Lin& L = sel(b);  // (P3271: its MXFP8 copy)
+    if (ldx != L.k) qlog::fail("mtp", "bf16 linear %d×%d: input stride %d", L.n, L.k, ldx);
+    lin_forward(L, x, y, M, st());
   }
   // the KV rows' k ‖ v ([M][512]): wk and wv (EXL3, two calls into the interleaved rows) or the fused BF16 Lin
   void kvx(int kind, const bf16* a, int M) {
-    if (keep) return lin_forward(bkv, a, KV, M, st());
+    if (keep) return lin_forward(sel(bkv), a, KV, M, st());
     x3(wk, kind, a, M, kH, KV, 2 * kDsaDim);
     x3(wv, kind, a, M, kH, KV + kDsaDim, 2 * kDsaDim);
   }
@@ -281,13 +304,14 @@ Mtp::~Mtp() {
                   (void*)P.IDX, (void*)P.CNT, (void*)P.IDS, (void*)P.TOK, (void*)P.LV, (void*)P.norm_e, (void*)P.norm_h,
                   (void*)P.norm, (void*)P.attn_norm, (void*)P.ffn_norm, (void*)P.iqn_w, (void*)P.iqn_b, (void*)P.ikn_w,
                   (void*)P.ikn_b, (void*)P.lnorm, (void*)P.rbias, P.ws, (void*)P.SCR, (void*)P.LRI, (void*)P.UB,
-                  (void*)P.QH, (void*)P.OH, (void*)P.LRV, (void*)P.CGV, (void*)P.CGI})
+                  (void*)P.QH, (void*)P.OH, (void*)P.LRV, (void*)P.CGV, (void*)P.CGI, (void*)P.hrows, (void*)P.XH})
     if (x) cudaFree(x);
   if (P.htok) cudaFreeHost(P.htok);
   if (P.hprb) cudaFreeHost(P.hprb);
   if (P.hlv) cudaFreeHost(P.hlv);
   for (void* x : P.xdev) cudaFree(x);
-  for (Lin* L : {&P.ikw, &P.router, &P.blin, &P.bwq, &P.bkv, &P.bwo, &P.biq, &P.bsh1, &P.bsh2, &P.bdown, &P.bupl, &P.hdn, &P.lra, &P.lrb, &P.lra4})
+  for (Lin* L : {&P.ikw, &P.router, &P.blin, &P.bwq, &P.bkv, &P.bwo, &P.biq, &P.bsh1, &P.bsh2, &P.bdown, &P.bupl, &P.hdn, &P.lra, &P.lrb, &P.lra4,
+                 &P.mlin, &P.mwq, &P.mkv, &P.mwo, &P.miq, &P.msh1, &P.msh2, &P.mdown, &P.mupl})
     lin_free(*L);  // (an empty Lin: nothing)
   if (P.ex) moe_free(P.ex);
   if (P.exm) moe_mx_free(P.exm);
@@ -350,7 +374,13 @@ void Mtp::upload(const Weights& W) {
   if (P.keep == (W.has("mtp_linear.trellis") || W.has("mtp_linear.streams")))
     qlog::fail("mtp", "mtp_linear: %s", P.keep ? "both EXL3 and as stored in the table" : "not in the table");
   P.nv4 = P.keep && W.info("mtp_linear.weight").dtype == "U8";
-  if (P.keep) {
+  // P3271 / P3272 at load: the arm's copies made when the patch is on (M5F_DRAFT_ARMS=1: every arm's and the base's —
+  // a measuring load that switches them per round), the base's not made when the arm is on
+  const bool arms = std::getenv(PLUS_ENV("DRAFT_ARMS")) != nullptr;
+  const bool mx8 = P.nv4 && W.has("mtp_linear.bf16") && (arms || patch::on(patch::mtp_mx8));
+  if (P.nv4 && patch::on(patch::mtp_mx8) && !W.has("mtp_linear.bf16"))
+    qlog::warn("mtp", "P3271: the table has no <key>.bf16 records (tools/tensor_table.py before P3271): NVFP4 layer");
+  if (P.keep && !(mx8 && !arms && patch::on(patch::mtp_mx8))) {
     const int f = P.nv4 ? int(WMat::NVFP4) : int(WMat::BF16);
     P.blin = lb({"mtp_linear.weight"}, kH, kH, f);  // this rank's half of [e ‖ h] (tensor table: d1 — rank 0 e, rank 1 h)
     P.bwq = lb({a + "wq.weight"}, kQ, kH, f);
@@ -374,7 +404,51 @@ void Mtp::upload(const Weights& W) {
       for (int r = 0; r < 2; r++) half(P.bwq, r, P.hq[r]), half(P.bwo, r, P.ho[r]);
       P.hv = true;
     }
-  } else {
+  }
+  if (mx8) {  // P3271: the MXFP8 copies from the BF16 records (this rank's slices, the NVFP4 rows' rules)
+    const size_t b0 = b;
+    auto mb = [&](const std::vector<std::string>& n, int rows, int k) {
+      std::vector<bf16> w;
+      w.reserve(size_t(rows) * k);
+      for (const std::string& x : n) {
+        std::vector<int64_t> sh;
+        const std::vector<uint8_t> v = W.slice(x, &sh);
+        if (W.info(x).dtype != "BF16" || sh.size() != 2 || sh[1] != k || v.size() != size_t(sh[0]) * k * 2)
+          qlog::fail("mtp", "P3271: %s %s, not bf16 [·][%d]", x.c_str(), W.info(x).dtype.c_str(), k);
+        const bf16* p = reinterpret_cast<const bf16*>(v.data());
+        w.insert(w.end(), p, p + size_t(sh[0]) * k);
+      }
+      if (w.size() != size_t(rows) * k) qlog::fail("mtp", "P3271: %s %zu values (%d×%d)", n[0].c_str(), w.size(), rows, k);
+      std::vector<uint8_t> q(w.size()), sc(w.size() / 32);
+      mx8_quant(w.data(), rows, k, q.data(), sc.data());
+      Lin L = lin_make(WMat::MXFP8, rows, k, q.data(), sc.data());
+      b += size_t(L.npad) * k + size_t(L.npad) * (k / 32);
+      return L;
+    };
+    P.mlin = mb({"mtp_linear.bf16"}, kH, kH);
+    P.mwq = mb({a + "wq.bf16"}, kQ, kH);
+    P.mkv = mb({a + "wk.bf16", a + "wv.bf16"}, 2 * kDsaDim, kH);
+    P.mwo = mb({a + "wo.bf16"}, kH, kQ);
+    P.miq = mb({i + "wq_b.bf16"}, kIq, kH);
+    P.msh1 = mb({kP + "shared_experts.w1.bf16"}, kSh, kH);
+    P.msh2 = mb({kP + "shared_experts.w2.bf16"}, kH, kSh);
+    P.mdown = mb({kP + "routed_expert_down_proj.bf16"}, kMoeLatent, kH);
+    P.mupl = mb({kP + "routed_expert_up_proj.bf16"}, kH, kMoeLatent);
+    auto half8 = [](const Lin& L, int r, Lin& h) {  // (P3242's views on the MXFP8 layout: 512 + 16 B a tile and k32)
+      const size_t KB = size_t(L.k) / 32, t = size_t(L.n) / 32;
+      if (L.fmt != WMat::MXFP8 || L.npad != L.n || (L.n / 2) % 64 || L.pk || L.q8)
+        qlog::fail("mtp", "P3271: %d×%d (npad %d) has no row halves", L.n, L.k, L.npad);
+      h = L;
+      h.n = h.npad = L.n / 2;
+      h.w = static_cast<uint8_t*>(L.w) + r * t * KB * 512;
+      h.s = L.s + r * t * KB * 16;
+    };
+    for (int r = 0; r < 2; r++) half8(P.mwq, r, P.mhq[r]), half8(P.mwo, r, P.mho[r]);
+    P.mhv = true;
+    qlog::info("mtp", "P3271: the MTP layer's linears as MXFP8 W8A16 from the BF16 records · %.1f MB a rank%s",
+               (b - b0) / 1e6, P.blin.w ? " (the NVFP4 copies kept: M5F_DRAFT_ARMS)" : "");
+  }
+  if (!P.keep) {
     P.lin = x3("mtp_linear", kH, kH);  // this rank's half of [e ‖ h] (tensor table: in — rank 0 e, rank 1 h)
     P.wq = x3(a + "wq", kH, kQ);
     P.wk = x3(a + "wk", kH, kDsaDim);
@@ -407,7 +481,8 @@ void Mtp::upload(const Weights& W) {
     P.exm = moe_mx_upload(W, kP), b += moe_mx_bytes();
     P.mxsc = moe_mx_scratch(P.S), P.wkb += moe_mx_scratch_bytes(P.S);
     if (P.nv4)
-      qlog::info("mtp", "the MTP layer: NVFP4 W4A16 linears (the drafter sidecar), MXFP4 W4A8 experts as stored");
+      qlog::info("mtp", "the MTP layer: %s linears, MXFP4 W4A8 experts as stored",
+                 P.blin.w ? "NVFP4 W4A16 (the drafter sidecar)" : "MXFP8 W8A16 (P3271)");
     else
       qlog::info("mtp", "the MTP layer as stored: BF16 linears, MXFP4 W4A8 experts (the official drafter's forms)");
   } else {
@@ -419,8 +494,22 @@ void Mtp::upload(const Weights& W) {
     if (W.has("output_draft.trellis") || W.has("output_draft.streams")) {
       P.hd = x3("output_draft", kH, P.VH);
     } else if (W.has("output_draft.weight")) {  // the drafter sidecar's NVFP4 copy of the checkpoint's BF16 head
-      P.hdn = lb({"output_draft.weight"}, P.VH, kH, WMat::NVFP4);
-      qlog::info("mtp", "draft head: NVFP4 W4A16 output_draft (the drafter sidecar)");
+      // P3272 on at load (not M5F_DRAFT_ARMS): the shortlist reranked from the target's head — no NVFP4 copy
+      const bool f6 = patch::on(patch::mtp_fq6rr) && P.sh.head->fitq();
+      if (!f6 || arms) {
+        P.hdn = lb({"output_draft.weight"}, P.VH, kH, WMat::NVFP4);
+        qlog::info("mtp", "draft head: NVFP4 W4A16 output_draft (the drafter sidecar)");
+      }
+      if ((f6 || arms) && P.sh.head->fitq()) {  // P3272: the target head's code bytes row-major
+        const size_t rb = fitq_rows_bytes(P.sh.head->f);
+        P.hrows = dmalloc<uint8_t>(rb);
+        P.XH = dmalloc<half>(size_t(P.S) * kH);
+        fitq_rows_make(P.sh.head->f, P.hrows, P.sh.s);
+        CUDA_CHECK(cudaStreamSynchronize(P.sh.s));
+        b += rb + size_t(P.S) * kH * 2;
+        qlog::info("mtp", "P3272: the shortlist's logits from the target's fq6 head (its rows copy %.2f GiB a rank)%s",
+                   rb / double(1 << 30), P.hdn.w ? " · output_draft kept (M5F_DRAFT_ARMS)" : "");
+      }
     } else {
       qlog::warn("mtp", "the pack has no output_draft (the drafter's 4-bit head copy): drafts use the target's head");
       P.head = kMtpHeadTarget;
@@ -444,7 +533,7 @@ void Mtp::upload(const Weights& W) {
   // P3241 (the test hook M5F_DRAFT_LR=<dir>): the factor's files at load — the server's own factor comes later
   // (lr_load from Engine::draft_lr, server/lrbuild.py)
   const char* lr = std::getenv(PLUS_ENV("DRAFT_LR"));
-  if (P.hdn.w && lr && *lr && patch::on(patch::mtp_lrhead)) {
+  if ((P.hdn.w || P.hrows) && lr && *lr && patch::on(patch::mtp_lrhead)) {
     const std::string why = lr_load(lr, true);
     if (!why.empty()) qlog::fail("mtp", "P3241: %s", why.c_str());
   }
@@ -452,8 +541,8 @@ void Mtp::upload(const Weights& W) {
 
 std::string Mtp::lr_load(const std::string& dir, bool commit) {
   auto& P = *p_;
-  if (!P.hdn.w) return "no NVFP4 draft head (the drafter sidecar's output_draft)";
-  if (P.lra.w) return "a factor is attached already";
+  if (!P.hdn.w && !P.hrows) return "no NVFP4 draft head (the drafter sidecar's output_draft) and no P3272 rows copy";
+  if (P.lr_have) return "a factor is attached already";
   auto size_of = [&](const std::string& f) {
     FILE* fh = std::fopen((dir + "/" + f).c_str(), "rb");
     if (!fh) return -1L;
@@ -487,21 +576,26 @@ std::string Mtp::lr_load(const std::string& dir, bool commit) {
   // draft-only 4-bit form: 16.6 of 64 MiB a rank read a draft step) — the shortlist may differ, the drafts' logits stay
   // output_draft's rows (lr_rerank); the target verifies every draft
   // (both copies kept: the patch picks one a step — a measuring arm; 18 MiB a rank more)
-  P.lra = lin_make(WMat::BF16, P.VH, R, av.data(), nullptr);
+  // (memory, 12-31 m5f-mem: with P3262 on at attach only the NVFP4 copy is made — the bf16 lra, 64 MiB a rank, was
+  // read only by the patch's off arm; M5F_DRAFT_ARMS keeps both, the patch at run time picking one as before)
+  const bool both = !patch::on(patch::mtp_lr4) || std::getenv(PLUS_ENV("DRAFT_ARMS")) != nullptr;
+  if (both) P.lra = lin_make(WMat::BF16, P.VH, R, av.data(), nullptr);
   P.lra4 = lin_make_nvfp4(P.VH, R, reinterpret_cast<const bf16*>(av.data()), 0);
+  if (!P.lra.w && !P.lra4.w) return dir + "/" + fa + ": the factor not made";
+  P.lr_have = true;
   P.SCR = dmalloc<float>(size_t(P.S) * P.VH), P.LRI = dmalloc<int>(size_t(P.S) * Impl::kLrK);
   P.UB = dmalloc<bf16>(size_t(P.S) * R);
   P.LRV = dmalloc<float>(size_t(P.S) * Impl::kLrK);  // (P3257 / P3258: the shortlist's values, the row gather's pieces)
   P.CGV = dmalloc<float>(size_t(P.S) * 2 * Impl::kLrK), P.CGI = dmalloc<int>(size_t(P.S) * 2 * Impl::kLrK);
   CUDA_CHECK(cudaDeviceSynchronize());
-  P.wbytes += size_t(R) * kH * 2 + size_t(P.VH) * R * 2 + size_t(P.VH) * R * 9 / 16 +
+  P.wbytes += size_t(R) * kH * 2 + (P.lra.w ? size_t(P.VH) * R * 2 : 0) + size_t(P.VH) * R * 9 / 16 +
               size_t(P.S) * (P.VH * 4 + Impl::kLrK * 4 * 6 + R * 2);
   qlog::info("mtp", "P3241 draft head shortlist: rank-%d factor (%s%s), top %d a rank, logits from output_draft's rows",
              R, dir.c_str(), patch::on(patch::mtp_lr4) ? ", scores NVFP4: P3262" : "", Impl::kLrK);
   return "";
 }
 
-bool Mtp::lr_on() const { return p_->lra.w != nullptr; }
+bool Mtp::lr_on() const { return p_->lr_have; }
 
 size_t Mtp::weight_bytes() const { return p_->wbytes; }
 size_t Mtp::work_bytes() const { return p_->wkb; }
@@ -620,14 +714,22 @@ void Mtp::Impl::head_step(int k, int B) {
   // difference at the shortlist relative to the row's largest |logit|; a [lrchk] line every 64 rows — reads LH: not with
   // P3244)
   static const bool chk = std::getenv(PLUS_ENV("PROF_LRCHK")) != nullptr;
-  const bool lr = head == kMtpHeadDraft && hdn.w && lra.w && patch::on(patch::mtp_lrhead);
-  const bool comp = lr && patch::on(patch::mtp_lrcomp) && !(chk && sync_mode());  // P3244
+  const bool lr = head == kMtpHeadDraft && (hdn.w || hrows) && lr_have && patch::on(patch::mtp_lrhead);
+  const bool comp = lr && patch::on(patch::mtp_lrcomp) && !(chk && sync_mode() && hdn.w);  // P3244
+  const bool f6 = lr && hrows && (patch::on(patch::mtp_fq6rr) || !hdn.w);  // P3272: the target head's own logits
   if (lr) {  // P3241: the shortlist's logits
     lin_forward(lrb, g, UB, B, s);
-    lin_forward_f32(lra4.w && patch::on(patch::mtp_lr4) ? lra4 : lra, UB, SCR, B, s);  // (P3262: the 4-bit copy)
+    lin_forward_f32(lra4.w && (patch::on(patch::mtp_lr4) || !lra.w) ? lra4 : lra, UB, SCR, B, s);  // (P3262: the 4-bit copy;
+    // the only one when it was on at attach)
     lr_topsel(SCR, B, VH, kLrK, LRI, comp ? nullptr : LH, s, patch::on(patch::mtp_lrsel));  // (P3243: on a cluster)
-    lr_rerank(hdn.w, hdn.s, hdn.gs, kH, g, kH, LRI, kLrK, B, LH, VH, s, comp ? LRV : nullptr);
-    if (chk && sync_mode()) {
+    if (f6) {  // (each listed logit bitwise the target head's fp32 one; comp: then picked in the list's order)
+      fitq_rotate(sh.head->f, g, B, kH, XH, s);
+      fitq_rerank(sh.head->f, hrows, XH, B, 1, 0, LRI, kLrK, LH, VH, s);
+      if (comp) lr_pick(LH, VH, LRI, kLrK, B, LRV, s);
+    } else {
+      lr_rerank(hdn.w, hdn.s, hdn.gs, kH, g, kH, LRI, kLrK, B, LH, VH, s, comp ? LRV : nullptr);
+    }
+    if (chk && sync_mode() && hdn.w) {
       static double n_rows = 0, hit = 0, mass = 0, dmax = 0;
       std::vector<float> full(size_t(B) * VH), mine(size_t(B) * VH);
       float* tmp = SCR;  // (the scores are spent)
@@ -681,7 +783,7 @@ void Mtp::Impl::layer(int k, int B, bool sel, int bucket) {
   cudaStream_t s = st();
   const bf16* u = step(UC, k);
   const bool ws = wsp();  // P3242: this rank's 16 heads of q (into QH, gathered into Q below)
-  if (ws) lin_forward(hq[R], AL, QH, B, s);
+  if (ws) lin_forward(qh(R), AL, QH, B, s);
   else lx(wq, bwq, kExl3Dec, AL, B, kH, Q);
   dsa_qnorm(AL, kH, IdxNorm{iqn_w, iqn_b}, B, Y, kH, s);
   lx(iq, biq, kExl3Dec, Y, B, kH, IQ);
@@ -713,7 +815,7 @@ void Mtp::Impl::layer(int k, int B, bool sel, int bucket) {
   bf16* att = step(ATT, k);
   bf16* r = step(RR, k);
   if (ws) {  // P3242: this rank's 2,816 outputs (OH), both ranks' → att
-    lin_forward(ho[R], O, OH, B, s);
+    lin_forward(oh(R), O, OH, B, s);
     const AgPiece op{OH, att, (long long)kH, (long long)kH * 2, 0, (long long)kH, kH};
     sh.comm->gather_rows(&op, 1, B, s, false);
   } else {

@@ -77,6 +77,7 @@ from m5f_proto import encoding as enc
 from m5f_proto import tekken
 from proto.glm47 import coerce, schema_types  # vLLM's extract_types_from_schema / coerce_to_schema_type (one port)
 from proto.stream import Detok, LiveCalls, qlog
+from proto.tokens import encode_runs, split_ok_tok
 
 # ---- the frame's names (chat.py, proto/render.py; the Jinja path is not used here) ----------------------------------
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
@@ -185,6 +186,7 @@ class Chat:
         self.model_dir, self.plain, self._media = model_dir, plain_specials, None
         path = os.path.join(model_dir, "tekken.json")
         self.tk, self.ordinary, self.tok = tekken.build(path)  # tok: all specials (ids ↔ text)
+        self.split = split_ok_tok(self.ordinary)  # a long text piece in parallel pieces, the same ids (encode_runs)
         if self.tk.version != "v15":
             raise ValueError(f"{path}: tokenizer {self.tk.version}, this server speaks v15")
         sp = self.sp = self.tk.special_id
@@ -234,13 +236,13 @@ class Chat:
         """runs → ids: a control id as it is, each text piece on its own (encode_ordinary), an image place → -1"""
         texts = [r for r in runs if isinstance(r, str)]
         t = self.ordinary if self.plain else self.tok
-        it = iter(t.encode_batch(texts, add_special_tokens=False) if texts else ())
+        it = iter(encode_runs(t, texts, self.split and self.plain))
         out = []
         for r in runs:
             if isinstance(r, int):
                 out.append(r)
             elif isinstance(r, str):
-                out += next(it).ids
+                out += next(it)
             else:
                 out.append(-1)
         return out

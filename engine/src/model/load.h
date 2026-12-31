@@ -110,7 +110,11 @@ constexpr int kGdpYq = 0, kGdpYk = kGdpQ, kGdpYv = kGdpQ + kGdpK, kGdpYz = kGdpQ
 struct GdpLin {
   QLin wq, wk, wv, wz;     // EXL3 / FITQ out halves → Y columns kGdpYq / kGdpYk / kGdpYv / kGdpYz
   Lin db;                  // bf16 [w_decay ‖ w_beta] [80][5632] → DB (gdp.h kGdpDB)
+  Lin dbf;                 // P4827: both ranks' [w_decay ‖ w_beta] [2][80][5632] (db's K splits) → DBF
   QLin wo;                 // [1280 → 5632]: the rank's input columns (a partial)
+  // P4861 gdp_owo (loaded while the patch is on at load): the whole wo [2560 → 5632] (both ranks' input halves, the
+  // pack's record as stored — Weights::raw); wo is then a view of this rank's half in it (the same bytes as its slice)
+  QLin wof;
   R1 wo_r1;                // (ablit sidecar) wo's correction: z's 1280 columns of this rank
   GdpW core;               // kernels/gdp's block (conv taps, A, dt_bias, o_norm)
 };
@@ -139,6 +143,9 @@ struct MoeW {
   bool rsplit = false;
   Lin rh[2];
   QLin dh[2];
+  // P4825 pf_router_whole: the whole router's bf16 copy (no 12-bit one: prompt steps only), the same split — rh[h].w are
+  // views into it (rows 256·h …: the same bytes lin_make lays out for each half)
+  Lin rall;
   // P4870 moe_lat_mix (FITQ packs): the latent up stored as its two output-column halves (fitq_split_cols: 2816 | 2816,
   // the same bytes) — up then owns the block and is never called whole: decode / verify steps with the patch run this
   // rank's half, every other call both (a column's bits are the whole call's). uh: the views
@@ -197,6 +204,11 @@ Exl3Lin exl3_upload(const Weights& W, const std::string& key, int in, int out, s
 // from the tile words (fq3p5 / fq5 / fq6), the unit its code's (the table checked every record's), rot_out 1 iff no
 // out_signs (the head); the signs made fp16 ±1 here (fitq_signs). Same contract as exl3_upload.
 FitqLin fitq_upload(const Weights& W, const std::string& key, int in, int out, std::vector<void*>& dev, size_t* bytes);
+// P4861: a row-parallel ("in") FITQ linear's whole record on this rank (in: the whole input; the pack's rows as stored),
+// checked against this rank's slice (the slice's bytes at its offset in the whole: else it fails); half: the view of
+// this rank's input half in it (streams, σ_in at the rank's offset; s_row / σ_out shared)
+FitqLin fitq_upload_whole(const Weights& W, const std::string& key, int in, int out, std::vector<void*>& dev,
+                          size_t* bytes, FitqLin* hv);
 // the linear in the pack's form: `<key>.streams` in the table → FITQ, else EXL3
 QLin qlin_upload(const Weights& W, const std::string& key, int in, int out, std::vector<void*>& dev, size_t* bytes);
 

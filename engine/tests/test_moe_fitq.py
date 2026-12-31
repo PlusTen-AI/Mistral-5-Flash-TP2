@@ -21,7 +21,13 @@ Checks (each decides one thing; exit 1 on a failure):
      --skew routes it from skewed expert weights (the pack's count spread), --ab 'name=0|1,…;…' times A8 patch arms
      and checks each arm's chunk output bitwise == the defaults' (tests/prof_moe_fq8.py: the same with k_fq8's phase
      cycles)
-  node, dev container:  python3 engine/tests/test_moe_fitq.py --fitq2 <dir with fitq2.py> [--time]"""
+  --ybf (P4845 moe_y_bf16, the official y dtype and finalize): with it off, each call's fp32 y (moe_view) is the down's
+     d; with it on (a scratch made with it on: bf16 y) — y == bf16(d) and the chunk out == a host reference of
+     FlashInfer's deterministic finalize on bf16(d) (slot 0 an fp32 multiply, then fp32 fma in slot order, one bf16
+     rounding; fp32 out: unrounded), bitwise — prompt chunks 2,048 and 8,192 rows (A16 k_fpf, A8 k_fqr), decode M 1 … 32
+     (A16 k_gemm_dec_fq + k_comb, + P4936 comb_tail; A8 k_a8), and batch invariance: every dec M's rows == the chunk's,
+     the 8,192 chunk's first 2,048 rows == the 2,048 chunk (the checks above run with P4845 off: the base's fp32 y)
+  node, dev container:  python3 engine/tests/test_moe_fitq.py --fitq2 <dir with fitq2.py> [--time] [--ybf]"""
 import argparse
 import math
 import os
@@ -45,6 +51,7 @@ ap.add_argument("--ab", default="", help="--pf-stages: A8 arms 'name=0|1,…;…
                 "defaults, put back after it; the defaults' arm first): µs a call each, every arm's chunk output (fp32) "
                 "bitwise == the defaults' arm (a check)")
 ap.add_argument("--no-a16", action="store_true", help="--pf-stages: the A8 arms only")
+ap.add_argument("--ybf", action="store_true", help="P4845 moe_y_bf16's bit checks (docstring)")
 a = ap.parse_args()
 sys.path.insert(0, a.fitq2)
 import fitq2 as F2  # noqa: E402
@@ -55,6 +62,7 @@ dev = "cuda"
 gen = torch.Generator(device=dev).manual_seed(1224)
 cg = torch.Generator().manual_seed(1224)
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "tests/bind/moe_k.cu", "src/model/patches.cc"], log=a.log)
+m.patch("moe_y_bf16", False)  # (the checks a … A8 2. and the stages: the base's fp32 y; --ybf switches P4845)
 bad = []
 
 
@@ -269,8 +277,10 @@ def staged(R):
             if ref is None:
                 ref = o
             else:
+                dif = (o.double() - ref.double()).norm(dim=1) / ref.double().norm(dim=1).clamp_min(1e-30)
                 ok(torch.equal(o, ref), f"--ab [{arm}] M {R} {'skew' if a.skew else 'uniform'}: chunk out (fp32) == the "
-                   f"defaults' arm, bitwise ({int((o != ref).sum())} differ)")
+                   f"defaults' arm, bitwise ({int((o != ref).sum())} differ; rel L2 a row vs the defaults' max "
+                   f"{float(dif.max()):.2e}, median {float(dif.median()):.2e})")
         for nm_, on in sets:
             m.patch(nm_, not on)
         m.scratch_free(s_)
@@ -279,5 +289,117 @@ def staged(R):
 
 if a.pf_stages:
     staged(a.pf_stages)
+
+
+def rn32(x, e):
+    """fl32 of the exact value x + e (x fp64, e its exact remainder): x's fp32 rounding, unless x lies on a midpoint of
+    two fp32 neighbours and e ≠ 0 — then the side e points to (round to nearest of the exact value, not of x)"""
+    r = x.float()
+    rd = r.double()
+    inf = torch.full_like(r, float("inf"))
+    o = torch.where(rd > x, torch.nextafter(r, -inf), torch.nextafter(r, inf)).double()
+    tie = (x == (rd + o) * 0.5) & (e != 0)
+    return torch.where(tie, torch.where(e > 0, torch.maximum(rd, o), torch.minimum(rd, o)).float(), r)
+
+
+def fma32(a, b, c):
+    """__fmaf_rn(a, b, c) on the host: a·b exact in fp64 (a fp32 × b bf16: 32 bits), then the exact sum by TwoSum"""
+    p = a.double() * b.double()
+    c = c.double()
+    s_ = p + c
+    bb = s_ - p
+    e = (p - (s_ - bb)) + (c - bb)
+    return rn32(s_, e)
+
+
+def official(y32, ids, w):
+    """FlashInfer 0.7.6.post1 blackwell/moe_finalize.py moe_unpermute on y = bf16(d): slot 0 mul.rn.f32, later slots
+    fma.rn.f32 in slot order (a masked slot skipped; a masked slot 0 leaves +0) → the fp32 sum (bf16 out: one rounding)"""
+    R = ids.shape[0]
+    out = torch.empty(R, L, dtype=torch.float32, device=dev)
+    for r0 in range(0, R, 1024):
+        r1 = min(R, r0 + 1024)
+        yb = y32[r0 * TK:r1 * TK].view(r1 - r0, TK, L).bfloat16().float()
+        acc = torch.zeros(r1 - r0, L, dtype=torch.float32, device=dev)
+        for k in range(TK):
+            ok_ = ((ids[r0:r1, k] >= 0) & (ids[r0:r1, k] < E))[:, None]
+            wk = w[r0:r1, k:k + 1].expand(-1, L)
+            v = (wk.double() * yb[:, k].double()).float() if k == 0 else fma32(wk, yb[:, k], acc)
+            acc = torch.where(ok_, v, acc)
+        out[r0:r1] = acc
+    return out
+
+
+def ybf_checks():
+    def data(R, seed):
+        g = torch.Generator(device=dev).manual_seed(seed)
+        c = torch.Generator().manual_seed(seed)
+        z = torch.randn(R, L, device=dev, generator=g).bfloat16()
+        ids = torch.stack([torch.randperm(E, generator=c)[:TK] for _ in range(R)]).int().to(dev).contiguous()
+        w = (torch.rand(R, TK, device=dev, generator=g) * 0.3 + 0.05).contiguous()
+        return z, ids, w
+
+    z8, i8, w8 = data(8192, 1231)
+    res = {}
+    for a8_ in (False, True):
+        m.fitq_a8(a8_)
+        tag = "A8" if a8_ else "A16"
+        # off: fp32 y = d, the reference's input (a scratch made with P4845 off)
+        m.patch("moe_y_bf16", False)
+        s0 = m.scratch_new(8192)
+        ref = {}
+        for R in (2048, 8192):
+            z, ids, w = z8[:R].contiguous(), i8[:R].contiguous(), w8[:R].contiguous()
+            m.experts(HE[0], s0, z, ids, w, False, True)
+            y = m.view(s0, R)[4]
+            assert y.dtype == torch.float32
+            ref[R] = (y.bfloat16(), official(y, ids, w))
+            del y
+        m.scratch_free(s0)
+        # on: a scratch made with P4845 on (bf16 y)
+        m.patch("moe_y_bf16", True)
+        s1 = m.scratch_new(8192)
+        on = {}
+        for R in (2048, 8192):
+            z, ids, w = z8[:R].contiguous(), i8[:R].contiguous(), w8[:R].contiguous()
+            o32 = m.experts(HE[0], s1, z, ids, w, False, True)
+            yv = m.view(s1, R)[4]
+            o16 = m.experts(HE[0], s1, z, ids, w, False, False)
+            yb, rf = ref[R]
+            res[f"{tag} chunk {R}: y == bf16(d)"] = yv.dtype == torch.bfloat16 and torch.equal(yv.view(torch.int16),
+                                                                                             yb.view(torch.int16))
+            res[f"{tag} chunk {R}: out fp32 == reference"] = torch.equal(o32.view(torch.int32), rf.view(torch.int32))
+            res[f"{tag} chunk {R}: out bf16 == bf16(reference)"] = torch.equal(o16.view(torch.int16),
+                                                                               rf.bfloat16().view(torch.int16))
+            print(f"[moe-fitq] ybf {tag} chunk {R}: out fp32 vs reference "
+                  f"{int((o32.view(torch.int32) != rf.view(torch.int32)).sum())} differ", flush=True)
+            on[R] = (o32, o16)
+            del yv
+        res[f"{tag} chunk 8192 rows 0 … 2047 == chunk 2048"] = (torch.equal(on[8192][1][:2048], on[2048][1]) and
+                                                                 torch.equal(on[8192][0][:2048], on[2048][0]))
+        # dec M 1 … 32 (A16: k_comb, then P4936 comb_tail) == the chunk's rows and the reference's
+        arms = [("k_comb", False)] + ([("comb_tail", True)] if not a8_ else [])
+        for nm_, cd in arms:
+            m.patch("moe_comb_down", cd)
+            bad_m = []
+            for M in range(1, 33):
+                z, ids, w = z8[:M].contiguous(), i8[:M].contiguous(), w8[:M].contiguous()
+                o16 = m.experts(HE[0], s1, z, ids, w, True, False)
+                o32 = m.experts(HE[0], s1, z, ids, w, True, True)
+                if not (torch.equal(o16, on[2048][1][:M]) and torch.equal(o32.view(torch.int32),
+                                                                         ref[2048][1][:M].view(torch.int32))):
+                    bad_m.append(M)
+            res[f"{tag} dec M 1 … 32 ({nm_}) == chunk rows == reference{' ' + str(bad_m) if bad_m else ''}"] = not bad_m
+            m.patch("moe_comb_down", False)
+        m.scratch_free(s1)
+        del on, ref
+    m.fitq_a8(False)
+    m.patch("moe_y_bf16", False)
+    for k_, v in res.items():
+        ok(v, f"ybf {k_}")
+
+
+if a.ybf:
+    ybf_checks()
 print("[moe-fitq] PASS" if not bad else f"[moe-fitq] FAIL {bad}")
 sys.exit(1 if bad else 0)
