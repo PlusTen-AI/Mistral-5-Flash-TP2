@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.30 — 2026-12-31
+- fix: with several slots, a request that began right after a copy round that went on (P168 copy drafts: the reply repeating earlier text, its drafts left for the next round) could stop both ranks with `[mtp] draft: slot A / rows of slot B` — the new request's first drafts had replaced the rows the waiting drafts read. Those drafts are now made first, from the request's own rows; the tokens are the same (reported by legendwind in #1 and magnetism87 in #2; the test scene follows #4).
+- fix: an image prompt step is cut at 8,192 rows (`MEDIA_STEP_ROWS`). A step holding image rows runs without prefill lanes, so with the 12,288-row chunk (and the last piece's 64 extra rows) it could pass the linear kernels' 8,192-row limit and stop both ranks with `[linear] M … > 8192`. Prompts without images keep their steps; rows keep their bits whatever step they fall in, so the tokens are the same (reported by magnetism87 in #6, with a fix proposed in #7).
+- common: fix: a sequence-parallel prefill lane with fewer rows than ranks (TP2: a one-row last lane, e.g. 1,025 rows in lanes of 256) left its transfers unjoined until their ticket came round again (`[comm] 64 collectives outstanding`); such a lane's transfers are now joined right after they are issued. Since 1.0.21 Flash runs a lane of ≤ 64 rows without sequence parallelism, so its plans are unchanged; same bits on every engine (reported by magnetism87 in #3, with a fix proposed in #5).
+
 ## 1.0.29 — 2026-12-31
 - fix: a short prompt step on a warm slot (under 1,024 new tokens: a continued conversation or a cached prefix) read stale attention rows of the other rank for the positions it had not seen in a prompt step — the reply's own tokens, or every row after a cache restore. Past position 131,072 those rows held other data and the reply degenerated into repetition; below it the error was silent. Such a step now fetches the missing rows first, as long prompt steps always did. Long prompt steps and decoding are unchanged (same bits).
 

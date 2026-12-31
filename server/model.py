@@ -51,6 +51,13 @@ CKPT_ALIGN = 64
 # rows (engine_gib: +0.03 GiB a rank, CHUNK_GIB's rate)
 CHUNK_LAST = CKPT_ALIGN
 
+# MODEL: a prompt step holding image rows has at most this many rows (the scheduler cuts it at CKPT_ALIGN): such a step
+# runs without prefill lanes (engine model.cc: lanes need no image rows — nv_), so every linear takes the whole step and
+# lin_forward / lin_forward_f32 stop above linear.h kMaxRows 8,192 (the GDP db, the indexer keys, the router) — with
+# server.chunk 12,288 and CHUNK_LAST an image prompt's step reached 8,193 … 12,352 rows (#6). Rows keep their bits
+# whatever step they fall in (the GDP chunk grid, P2966), so the cut changes no token
+MEDIA_STEP_ROWS = 8192
+
 # MODEL: server.prefill_pack takes only prompts of at most this many tokens into a shared call (0 = no limit): a
 # one-sequence prompt step attends its DSA rows by the row split (P4820 dsa_rsplit: the official single pass), a step of
 # several sequences by the position split (pages of 256 positions a rank: kernels/dsa kDsaPage, two partials folded) —
