@@ -41,7 +41,11 @@ struct SmemZ {
 // on lanes 16 … 31 (the second half computes tile 2ρ's state update itself from the same operands — the same operations,
 // so the same values — then its own; the state is replicated in both halves), one barrier, then o·f + bf16(P)·V for tile
 // 2ρ, then for tile 2ρ + 1. TURNS: the groups take turns on the tensor cores (QK of both tiles, P·V of both) as k_pf's.
-template <class Pol, int NB, int NE, bool TURNS>
+// CTA (P4927 pf_bulk_cta): the loader's bulk copies with a .shared::cta destination (latent dev.cuh bulk_row_cta: the
+// hardware copy, no driver routine) — the same bytes into the same slots on the same mbarrier: the same bits; the
+// .shared::cluster form (CTA false) is linked as __cuda_syscall_cp_async_bulk_unicast on sm_121 and its first launch
+// raises the context's per-thread stack limit (1.23 GiB of device memory a rank at the first prompt, every start)
+template <class Pol, int NB, int NE, bool TURNS, bool CTA = false>
 __global__ void __launch_bounds__(pfx::threads<NE>(), 1) k_pfz(typename Pol::Params P) {
   using namespace pfx;
   using E = typename Pol::Exp;
@@ -125,8 +129,12 @@ __global__ void __launch_bounds__(pfx::threads<NE>(), 1) k_pfz(typename Pol::Par
         mb_expect(&S.full[b], uint32_t(n) * RB);
       }
       __syncwarp();
-      if (lane < n)
-        bulk_row<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + OFF, Pol::key(P, rw, code), &S.full[b], pol);
+      if (lane < n) {
+        if constexpr (CTA)
+          bulk_row_cta<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + OFF, Pol::key(P, rw, code), &S.full[b], pol);
+        else
+          bulk_row<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + OFF, Pol::key(P, rw, code), &S.full[b], pol);
+      }
       if (n == 0) return;
     }
   }

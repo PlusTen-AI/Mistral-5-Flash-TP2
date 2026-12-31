@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.22 — 2026-12-31
+- memory: the KV pool ≈ 2.2M tokens a pair (was ≈ 2.0M), the same speed and the same bits: the prompt attention's key-row copies use the hardware bulk copy that links no driver routine, so the first prompt no longer grows the CUDA stack by ≈ 1 GiB a rank (P4927); the EXL3 library is loaded only when a linear needs it (the FITQ pack has none) and the engine is built uncompressed, −0.8 GiB of host memory a rank; NCCL is set up only at a first NCCL call, which Flash never makes (its collectives are RDMA), −0.4 GiB a rank.
+- memory: `server.memory_free_gib` 6 → 5 (the start check still leaves ≥ 2 GiB after the decode graphs).
+- common: NCCL can be set up lazily (`Comm::set_lazy_nccl`, off by default); the EXL3 library loads on first use.
+
 ## 1.0.21 — 2026-12-30
 - drafter: the MTP layer's linears in MXFP8 from the pack's BF16 (P3271, on): more drafts accepted at every depth (+3–10 % tokens a round), 1 stream prose 17.54 → 16.65 ms a token, 4 streams 39.64 → 37.76; KV unchanged, +89 MB a rank.
 - 4 streams: above 8 rows a verify step's MoE routing runs beside the mixer and the shared expert's first linear on the main stream (P4999, ≤ 8 rows as before): −0.5 ms a 4-stream verify (~0.5 %), 1 stream unchanged, bitwise.

@@ -348,16 +348,18 @@ void pfr_launch(const MqaP& P, int M, cudaStream_t s) {
   }
 }
 
-// P2974 dsa_pfx (pfx.cuh): k_pfz — a launch a row, the 32 heads, two key tiles a round
+// P2974 dsa_pfx (pfx.cuh): k_pfz — a launch a row, the 32 heads, two key tiles a round (P4927 pf_bulk_cta: its loader's
+// bulk copies in the .shared::cta form)
 template <int NB, int NE, bool TURNS, class Pol = MqaPol>
 void pfz_launch(const MqaP& P, int M, cudaStream_t s) {
   constexpr size_t smem = sizeof(latent::pfx::SmemZ<Pol, NB>);
   static_assert(smem <= 101376, "one CTA an SM");
-  static bool attr = false;
-  auto* k = latent::k_pfz<Pol, NB, NE, TURNS>;
-  if (!attr) {
+  static bool attr[2] = {false, false};
+  const bool cta = patch::on(patch::pf_bulk_cta);
+  auto* k = cta ? latent::k_pfz<Pol, NB, NE, TURNS, true> : latent::k_pfz<Pol, NB, NE, TURNS, false>;
+  if (!attr[cta]) {
     CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
-    attr = true;
+    attr[cta] = true;
   }
   k<<<M, latent::pfx::threads<NE>(), smem, s>>>(P);
 }
@@ -430,6 +432,18 @@ void iscore(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const 
 template <typename K>
 void set_smem(K* k, size_t bytes) {
   CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
+}
+// k_pf's form at a launch site: P2034 lat_pf_cpa (cp.async pieces), else P4927 pf_bulk_cta (the bulk copies'
+// .shared::cta form), else the library's base (.shared::cluster bulk copies) — the same bits (pf.cuh head comment)
+template <class Pol>
+void pf_base_launch(const MqaP& P, int M, cudaStream_t s) {
+  constexpr size_t smem = sizeof(latent::pf::Smem<Pol, false>);
+  const int f = patch::on(patch::lat_pf_cpa) ? 1 : patch::on(patch::pf_bulk_cta) ? 2 : 0;
+  static bool attr[3] = {false, false, false};
+  auto* k = f == 1 ? latent::k_pf<Pol, false, true> : f == 2 ? latent::k_pf<Pol, false, false, true>
+                                                              : latent::k_pf<Pol, false, false>;
+  if (!attr[f]) set_smem(k, smem), attr[f] = true;
+  k<<<M, latent::pf::threads<Pol>(), smem, s>>>(P);
 }
 
 // ================================================================================================================
@@ -923,12 +937,7 @@ void dsa_attn_rs(const bf16* q, long ldq, const int* idx, const int* cnt, const 
     case 2: return pfz_launch<2, 4, false, MqaPolRs>(P, M, s);
     default: break;
   }
-  constexpr size_t smem = sizeof(latent::pf::Smem<MqaPolRs, false>);
-  const bool cpa = patch::on(patch::lat_pf_cpa);
-  static bool attr[2] = {false, false};
-  auto* k = cpa ? latent::k_pf<MqaPolRs, false, true> : latent::k_pf<MqaPolRs, false, false>;
-  if (!attr[cpa]) set_smem(k, smem), attr[cpa] = true;
-  k<<<M, latent::pf::threads<MqaPolRs>(), smem, s>>>(P);
+  pf_base_launch<MqaPolRs>(P, M, s);
 }
 
 size_t dsa_ws_bytes() { return latent::dec::ws_bytes(kPieceRows, kMaxCh); }
@@ -957,12 +966,7 @@ void dsa_attn(const bf16* q, long ldq, const int* idx, const int* cnt, const int
       case 2: return pfz_launch<2, 4, false>(P, M, s);
       default: break;
     }
-    constexpr size_t smem = sizeof(latent::pf::Smem<MqaPol, false>);
-    const bool cpa = patch::on(patch::lat_pf_cpa);
-    static bool attr[2] = {false, false};
-    auto* k = cpa ? latent::k_pf<MqaPol, false, true> : latent::k_pf<MqaPol, false, false>;
-    if (!attr[cpa]) set_smem(k, smem), attr[cpa] = true;
-    k<<<M, latent::pf::threads<MqaPol>(), smem, s>>>(P);
+    pf_base_launch<MqaPol>(P, M, s);
     return;
   }
   // pieces a row: one wave of CTAs up to kPieceRows rows, ≤ the chunks; 1 above (GLM's / HY4 P2026's rule). A CTA

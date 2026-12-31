@@ -66,6 +66,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   for (auto& e : rd_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   qlog::info("model", "rank %d · patches: %s", c_.rank, patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
+  // lazy NCCL (core/comm.h): every collective of this engine takes the RDMA transport (P001 rdma_ar + P076
+  // rdma_gather; all_ranks' and the spec agree's small gathers in 8-byte parts) — NCCL is made only if one ever falls back
+  Comm::set_lazy_nccl(patch::on(patch::rdma_ar) && patch::on(patch::rdma_gather));
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_, LoadOpts{});
@@ -123,6 +126,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       for (const QLin* x : v) b = std::max(b, qws_bytes(*x, MR));
     }
     exl3_ws_bytes_ = b;
+    bool any_exl3 = W_.head.fitq() ? false : !W_.head.empty();  // (EXL3 linears in this load: the old pack format)
+    for (const BlockW& B : W_.blocks)
+      for (const QLin* x : {&B.g.wq, &B.g.wk, &B.g.wv, &B.g.wz, &B.g.wo, &B.d.wq, &B.d.wk, &B.d.wv, &B.d.wo, &B.d.iq,
+                            &B.f.w1, &B.f.w2, &B.m.down, &B.m.up, &B.m.sh1, &B.m.sh2})
+        any_exl3 |= !x->empty() && !x->fitq();
     exl3_ws_.push_back(dmalloc<uint8_t>(b));
     // side stream 1 (P4681 moe_route_side: moe.down off the main chain, up to kDecMaxRows rows): its own workspace
     size_t bs = 0;
@@ -139,7 +147,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     for (const BlockW& B : W_.blocks)
       if (B.ffn == 'm') bh = std::max(bh, qws_bytes(B.m.sh1, kDecMaxRows));
     exl3_ws_.push_back(dmalloc<uint8_t>(std::max<size_t>(bh, 256)));
-    exl3_init();
+    // exl3_init: the EXL3 kernels' shared-memory opt-ins — every call opts in lazily too, so with no EXL3 linear
+    // (the FITQ pack) it only loaded their modules (the driver's host images: C–D 12-31, with --no-compress, the
+    // workspaces stage's host heap 0.64 → 0.22 GiB a rank)
+    if (any_exl3) exl3_init();
     fitq_init();
     qlog::info("model", "rank %d · EXL3 / FITQ workspace %.1f MiB", c_.rank, b / double(1 << 20));
     // the A8 prompt decode cache (kernels/fitq fitq_dcache_init, server.fitq_act a8 / a8_prefill): the largest set of
@@ -1218,16 +1229,20 @@ SpecTarget Engine::target() {
     // 0's part back; the buffer grows to the largest round (every rank alike: the same n at the same call)
     t.agree = [this](int* v, int n) {
       const int W = comm_->world();
-      const size_t need = size_t(W + 1) * size_t(n) * 4;
+      // (each rank's part padded to an even count: 8-byte parts take the transport's small gather — an odd count's
+      // 4n bytes went to NCCL, Comm::ag_flat; the pad int is sent, never read)
+      const int np = (n + 1) & ~1;
+      const size_t need = size_t(W + 1) * size_t(np) * 4;
       if (need > agree_cap_) {
         CUDA_CHECK(cudaStreamSynchronize(s_));
         if (agree_buf_) CUDA_CHECK(cudaFree(agree_buf_));
         CUDA_CHECK(cudaMalloc(&agree_buf_, need));
+        CUDA_CHECK(cudaMemset(agree_buf_, 0, need));
         agree_cap_ = need;
       }
-      int* send = agree_buf_ + size_t(W) * n;
+      int* send = agree_buf_ + size_t(W) * np;
       CUDA_CHECK(cudaMemcpyAsync(send, v, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
-      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(n), s_);
+      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(np), s_);
       CUDA_CHECK(cudaMemcpyAsync(v, agree_buf_, size_t(n) * 4, cudaMemcpyDeviceToHost, s_));  // (rank 0's part)
       CUDA_CHECK(cudaStreamSynchronize(s_));
     };

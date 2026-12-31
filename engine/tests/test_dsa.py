@@ -407,6 +407,29 @@ def pf_units(name, sq, M, cand, idx, cnt, q, sl32, kv):
                     msgs.append(f"rank {r} form {form} {tag} lists differs")
     res(f"U3 {name} attn forms", ok, f"forms {FORMS} (global lists, own lists) = k_pf bit for bit"
         if ok else "; ".join(msgs))
+    # P4927 pf_bulk_cta (12-31): k_pf (form 0) and the forms (k_pfz: form 2) with the .shared::cta bulk copies against
+    # the .shared::cluster ones (off) and k_pf's cp.async form (P2034, unchanged code) — bit for bit, µs of each
+    dflt = {k: m.patch_on(k) for k in ("pf_bulk_cta", "lat_pf_cpa")}
+    def arm(cta, cpa, form):
+        m.set_patch("pf_bulk_cta", cta)
+        m.set_patch("lat_pf_cpa", cpa)
+        return lambda: run(0, form, picks[0][0], picks[0][1])
+    ref = arm(False, True, 0)()
+    ok, msgs, tb = True, [], {}
+    for form in [0] + FORMS:
+        for cta in (True, False):
+            o = arm(cta, False, form)()
+            same = torch.equal(o[0].view(torch.int32), ref[0].view(torch.int32)) and \
+                torch.equal(o[1].view(torch.int32), ref[1].view(torch.int32))
+            ok &= same
+            if not same:
+                msgs.append(f"form {form} cta {cta} differs from k_pf cp.async")
+            tb[f"form {form} {'cta' if cta else 'cluster'}"] = timed(arm(cta, False, form))
+    res(f"U3 {name} P4927 bulk forms", ok, f"forms {[0] + FORMS} × (.shared::cta, .shared::cluster) = k_pf's cp.async "
+        "form bit for bit" if ok else "; ".join(msgs))
+    print(f"[dsa] U3 {name} P4927 attn µs (rank 0, {M} rows, own lists): " + " | ".join(f"{k} {v:.0f}" for k, v in tb.items()))
+    for k, v in dflt.items():
+        m.set_patch(k, v)
     # µs on this rank's own lists (the engine's P2971 lists); the bf16 FLOP floor of the call: Σ own keys × 32 heads × 512 × 2
     m.set_patch("lat_pf_cpa", False)
     nk = float(picks[0][1].double().sum())

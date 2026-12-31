@@ -147,11 +147,11 @@ tail -f start.log
 ```
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build and its copy to
-the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 8.1 GiB · ≈ 2.00M
+the worker and the engine's build; a later start about a minute). Before it: `[kv pool] rank0 · … · 9.0 GiB · ≈ 2.2M
 tokens …`, `[prefix] on · <dir> · cap 64 GiB a node · …` (`[prefix] saving off: …` = the disk is short: report it)
-and `[serve] … · 16 slots · KV pool 8.1 GiB · ≤ 1,048,576 tokens a request · chunk 12288 · …` (the pool is
-what each machine's memory leaves after 6 GiB kept free, at most 9 GiB ≈ 2.23M tokens; on two Sparks ≈ 8 GiB ≈ 2.0M;
-much less than 8 GiB: report what else uses the memory). If a rank stops, both go down and the line names the log folder
+and `[serve] … · 16 slots · KV pool 9.0 GiB · ≤ 1,048,576 tokens a request · chunk 12288 · …` (the pool is
+what each machine's memory leaves after 5 GiB kept free, at most 9 GiB ≈ 2.23M tokens; on two Sparks ≈ 9 GiB ≈ 2.2M;
+much less than 8.5 GiB: report what else uses the memory). If a rank stops, both go down and the line names the log folder
 (`.work/results/serve/`); read the last lines there and report them.
 
 ## 6. Verify

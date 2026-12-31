@@ -33,7 +33,7 @@ Mistral's own serving code, which does not run on the Spark.
 | one agent writing code, tok/s | **55.4** |
 | four agents at once, total, tok/s | **110.4** |
 
-**1M context per request · 16 requests at once · a shared KV pool of ≈ 2.0M tokens.**
+**1M context per request · 16 requests at once · a shared KV pool of ≈ 2.2M tokens.**
 
 ```sh
 git clone https://github.com/PlusTen-AI/Mistral-5-Flash-TP2.git && cd Mistral-5-Flash-TP2
@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -53,7 +53,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
   indexer, all 512 routed experts by the model's own routing, the MTP drafter, the vision tower — nothing dropped. The
   math follows Mistral's own serving code; every weight runs as the pack stores it.
 - **Fits in two Sparks.** 422B parameters in a 182.5 GB pack, KL 0.008 from the original on final answers, with room
-  left for a ≈ 2.0M-token KV pool.
+  left for a ≈ 2.2M-token KV pool.
 - **Drafting that never changes a reply.** The checkpoint's MTP layer writes up to six drafts a round, as many as its
   confidence and the load are worth, by one rule at every temperature; replies that repeat earlier text get copy
   drafts, also while other requests decode beside them. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
@@ -179,7 +179,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.slots` | `16` | Requests served at the same time |
 | `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; on two Sparks, with 6 GiB a node left free, it fills ≈ 8.1 GiB ≈ 2.0M) |
+| `server.kv_pool_gib` | `9` | The shared KV pool, GiB a node at most (≈ 2.23M tokens; on two Sparks, with 5 GiB a node left free, the pool reaches this cap) |
 | `server.fitq_act` | `a8_prefill` | Prompt chunks on int8 activations; `a16`: 16-bit activations everywhere (slower prompts) |
 | `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
 | `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |

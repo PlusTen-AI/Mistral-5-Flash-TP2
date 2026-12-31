@@ -89,7 +89,7 @@ first_round_first = true
 # (1.03), rank 0's HTTP process (1.0), a dip (0.5) = 3.75 ≥ the hard floor 2 (was 2.20)
 slots = 16
 kv_pool_gib = 9
-memory_free_gib = 6
+memory_free_gib = 5   # 12-31: 6 → 5 (the user), after m5f-mem2's memory fixes; both pairs ≥ 2M; start check 5.29 − 1.03 − 1.0 − 0.5 = 2.76 ≥ the hard floor 2
 # prompt rows per prefill step (common serve.toml 8192): 12,288 — with P4821 pf_arena (prompt steps' phase buffers in
 # one arena) and P4822 pf_lanes_2k (lanes of 2,048 rows: 6 at this chunk). A–B 12-31 (results/runs/2026-12-30-m5f-pfarc/A
 # c2, one load, the same 24,576 tokens from position 0, medians): 3 × 8,192 8,368 ms · 2 × 12,288 8,037 · 16,384 + 8,192
