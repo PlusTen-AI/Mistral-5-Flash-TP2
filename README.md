@@ -21,17 +21,15 @@ Mistral's own serving code, which does not run on the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.0.21 (the 1.0.20 release + the 8-bit drafter) on one pair, served
-     defaults, effort max, T 1.0, seed 1, 8K context, full replies (cap 8192), the pack with the drafter sidecar (Weights).
-     Decode from a run of that build; the cold-prompt read (128K row, 130,389 tokens) and the next turn (+9,084 new tokens,
-     93 % reused) from the same pair's prefill run the same day on a build with 1.0.20's prompt path (the 8-bit drafter and
-     the later multi-stream draft lanes change the drafter only, not the prompt steps). -->
-| Mistral-5 Flash on 2× DGX Spark (FITQ2 3.5 pack · 1M · served defaults · effort max) | 1.0.21 |
+<!-- NUMBERS: server/bench_lite.py, 2026-12-31, engine 1.0.23 (1.0.22's TP2 bytes) on one pair, one served start,
+     served defaults, effort max, T 1.0, seed 1, 8K context, full replies (cap 8192), the pack with the drafter sidecar
+     (Weights), prompts sized exactly. -->
+| Mistral-5 Flash on 2× DGX Spark (FITQ2 3.5 pack · 1M · served defaults · effort max) | 1.0.23 |
 | :--- | ---: |
-| reading a cold 128K-token prompt (130,389 tokens) | **2,831 tok/s** · 46.1 s |
-| the next turn (+9,084 new tokens), first token | **4.49 s** |
-| one agent writing code, tok/s | **55.4** |
-| four agents at once, total, tok/s | **110.4** |
+| reading a cold 128K-token prompt (131,072 tokens) | **3,544 tok/s** · 37.0 s |
+| the next turn (+9,071 new tokens), first token | **2.99 s** |
+| one agent writing code, tok/s | **57.4** |
+| four agents at once, total, tok/s | **114.6** |
 
 **1M context per request · 16 requests at once · a shared KV pool of ≈ 2.2M tokens.**
 
@@ -45,7 +43,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.23** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -132,24 +130,24 @@ activations there too).
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (2026-12-30); the needle line from
+<!-- NUMBERS (continued): server/bench_lite.py, the same run as the summary table (2026-12-31); the needle line from
      checks/server_check.py. -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
 | :--- | ---: | ---: |
-| 1 agent writing code | **55.4** | 60 % |
-| 4 at once writing code (total) | **110.4** | 64 % |
-| 1 agent writing prose | 45.3 | 49 % |
-| 4 at once writing prose (total) | **111.0** | 56 % |
+| 1 agent writing code | **57.4** | 63 % |
+| 4 at once writing code (total) | **114.6** | 65 % |
+| 1 agent writing prose | 43.9 | 46 % |
+| 4 at once writing prose (total) | **110.7** | 56 % |
 
 | Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
 | :--- | ---: | ---: | ---: |
-| 8K | 10,589 | 2,557 | 4.14 s |
-| 32K | 42,103 | 2,860 | 14.72 s |
-| 64K | 65,156 | **2,886** | 22.58 s |
-| 128K | 130,389 | 2,831 | 46.05 s |
-| 256K | 260,873 | 2,698 | 96.68 s |
+| 8K | 8,192 | 3,516 | 2.33 s |
+| 32K | 32,768 | **3,618** | 9.06 s |
+| 64K | 65,536 | 3,555 | 18.44 s |
+| 128K | 131,072 | 3,544 | 36.98 s |
+| 256K | 262,144 | 3,333 | 78.66 s |
 
-The next turn, after the 128K read (+9,084 new tokens, 93 % reused): first token in **4.49 s**.
+The next turn, after the 128K read (+9,071 new tokens, 94 % reused): first token in **2.99 s**.
 
 A prompt near the 1M limit (998,936 tokens) is read and answered in 454 s, with three facts placed at 10 / 50 / 90 % of it
 all found.
