@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.31 — 2026-12-31
+- common: README: banner at the top, Performance right after the summary
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.30 — 2026-12-31
 - fix: with several slots, a request that began right after a copy round that went on (P168 copy drafts: the reply repeating earlier text, its drafts left for the next round) could stop both ranks with `[mtp] draft: slot A / rows of slot B` — the new request's first drafts had replaced the rows the waiting drafts read. Those drafts are now made first, from the request's own rows; the tokens are the same (reported by legendwind in #1 and magnetism87 in #2; the test scene follows #4).
 - fix: an image prompt step is cut at 8,192 rows (`MEDIA_STEP_ROWS`). A step holding image rows runs without prefill lanes, so with the 12,288-row chunk (and the last piece's 64 extra rows) it could pass the linear kernels' 8,192-row limit and stop both ranks with `[linear] M … > 8192`. Prompts without images keep their steps; rows keep their bits whatever step they fall in, so the tokens are the same (reported by magnetism87 in #6, with a fix proposed in #7).

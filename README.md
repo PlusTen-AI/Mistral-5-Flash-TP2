@@ -1,4 +1,4 @@
-<h1 align="center">Mistral 5 Flash on two DGX Sparks</h1>
+<p align="center"><img src="docs/banner.svg" alt="Mistral 5 Flash on two DGX Sparks" width="100%"></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-Mistral%205%20Flash%20422B--A24B-ffffff?style=flat-square&labelColor=000000">
@@ -43,7 +43,34 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.30** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.31** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+
+## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
+
+<!-- NUMBERS (continued): server/bench_lite.py, the same run as the summary table (2026-12-31); the needle line from
+     checks/server_check.py. -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
+| :--- | ---: | ---: |
+| 1 agent writing code | **57.4** | 63 % |
+| 4 at once writing code (total) | **114.6** | 65 % |
+| 1 agent writing prose | 43.9 | 46 % |
+| 4 at once writing prose (total) | **110.7** | 56 % |
+
+| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
+| :--- | ---: | ---: | ---: |
+| 8K | 8,192 | 3,516 | 2.33 s |
+| 32K | 32,768 | **3,618** | 9.06 s |
+| 64K | 65,536 | 3,555 | 18.44 s |
+| 128K | 131,072 | 3,544 | 36.98 s |
+| 256K | 262,144 | 3,333 | 78.66 s |
+
+The next turn, after the 128K read (+9,071 new tokens, 94 % reused): first token in **2.99 s**.
+
+A prompt near the 1M limit (998,936 tokens) is read and answered in 454 s, with three facts placed at 10 / 50 / 90 % of it
+all found.
 
 ## Why this engine
 
@@ -124,33 +151,6 @@ answers, against the original checkpoint run with Mistral's serving math (16-bit
 
 Generation = decode, draft and verify rows; prompts = prefill chunks (`server.fitq_act = "a16"` keeps 16-bit
 activations there too).
-
-## Performance
-
-Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
-Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
-
-<!-- NUMBERS (continued): server/bench_lite.py, the same run as the summary table (2026-12-31); the needle line from
-     checks/server_check.py. -->
-| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
-| :--- | ---: | ---: |
-| 1 agent writing code | **57.4** | 63 % |
-| 4 at once writing code (total) | **114.6** | 65 % |
-| 1 agent writing prose | 43.9 | 46 % |
-| 4 at once writing prose (total) | **110.7** | 56 % |
-
-| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
-| :--- | ---: | ---: | ---: |
-| 8K | 8,192 | 3,516 | 2.33 s |
-| 32K | 32,768 | **3,618** | 9.06 s |
-| 64K | 65,536 | 3,555 | 18.44 s |
-| 128K | 131,072 | 3,544 | 36.98 s |
-| 256K | 262,144 | 3,333 | 78.66 s |
-
-The next turn, after the 128K read (+9,071 new tokens, 94 % reused): first token in **2.99 s**.
-
-A prompt near the 1M limit (998,936 tokens) is read and answered in 454 s, with three facts placed at 10 / 50 / 90 % of it
-all found.
 
 ## Requirements
 
