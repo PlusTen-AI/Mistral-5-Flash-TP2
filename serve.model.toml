@@ -39,12 +39,12 @@ memory_hard_floor_gib = 2.0
 # draft graphs of other shapes and positions, the process's free heap pages; the warm-up's graphs replay on) — the rule:
 # an idle server is back at its memory after start
 memory_idle_reclaim_s = 60
-# rank 1 reads the command link in its engine thread and spins on it 20 ms after each call, a child process keeping the
-# link's interrupt CPU awake (serve.toml server.link_spin_ms, server/link.py SpinReader): the next call starts without a
-# wake-up from idle. C–D 12-31 served prose (call_trace, bench_lite cap 1024; results/runs/2026-12-31-m5f-srv): rank 0's
-# wait for rank 1 at each round's first collective, mean — x4 1.53 (reader thread + queue) → 0.61 (spin) → 0.02 ms
-# (spin + child; spin vs spin + child on the same rounds: 81.27 → 80.65 ms, 96.5 → 97.5 tok/s); x1 0.92 → 0.16 ms,
-# rounds 47.30 → 46.24 ms, 41.9 → 42.9 tok/s. Same calls, same tokens
+# rank 1 reads the command link in its engine thread and spins on it 20 ms after each call (serve.toml
+# server.link_spin_ms, server/link.py SpinReader): the next call starts without a thread's wake-up from idle. C–D 12-31
+# served prose (call_trace, bench_lite cap 1024; results/runs/2026-12-31-m5f-srv): rank 0's wait for rank 1 at each
+# round's first collective, mean — x4 1.53 (reader thread + queue) → 0.49–0.61 ms (spin); x1 0.92 ms (reader thread).
+# Same calls, same tokens. (12-31 a child process spinning on the link's interrupt CPU took it to 0.02 ms, but kept a
+# second core of rank 1 busy — removed.)
 link_spin_ms = 20
 # a planned checkpoint inside a prompt fill is saved inside it (serve.toml server.checkpoint_inside; the binding's
 # fill_ckpt, at a multiple of 64 — the indexer keys' 64-token rows — every GDP core call split there, its state copied

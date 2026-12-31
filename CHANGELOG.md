@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.32 — 2026-12-31
+- common: rank 1 no longer keeps a second CPU core spinning while it serves (the command link's awake child removed; rank 0's wait at a round's first collective back to ~0.5 ms, as with the spin alone)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.31 — 2026-12-31
 - common: README: banner at the top, Performance right after the summary
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
