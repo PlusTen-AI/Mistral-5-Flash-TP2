@@ -958,7 +958,15 @@ void Engine::run_step() {
     }
     CUDA_CHECK(cudaMemcpyAsync(d_fkseq_, fkseq_.data(), fkseq_.size() * sizeof(DsaSeq), cudaMemcpyHostToDevice, s_));
   }
-  rx_late_ = mode == kDec && patch::on(patch::moe_rx_async) && !lat_mix_on();  // (P4932: layer.cc's moved moe.route)
+  // P4820: a row-split prompt step not in lanes (eager: M < 1,024; the decode path: M ≤ 64) — the stage's missing peer
+  // rows (rs_from_ … rs_p0_: decode rows, or every row after a reset / restore / set_history / another slot) fetched
+  // here, one gather a DSA layer before the step: those plans are core/program build_dec's, which never issues dsa.ctx
+  // (its PColl::on is false — it must stay out of decode plans). Without it such a step attended stale stage rows: above
+  // position 131,072 P4913's key stage bytes (FP8 NaN — a warm reuse there degenerated), below it an older row's bytes.
+  // The same rows the lanes plan's dsa.ctx gathers (the page of this step's first tokens too: rewritten by dsa.kv after)
+  if (rs_on_ && mode != kLanes)
+    for (int di = 0; di < kDsaLayers; di++) rs_gather(di, false, s_);
+  rx_late_ =mode == kDec && patch::on(patch::moe_rx_async) && !lat_mix_on();  // (P4932: layer.cc's moved moe.route)
   // lane sub-steps (one sequence)
   ldseq_.clear(), lss_.clear(), lane_maxpos_.clear();
   if (mode == kLanes)
@@ -1030,7 +1038,10 @@ void Engine::run_step() {
   sr.R = R_, sr.mode = mode == kDec ? 1 : mode == kLanes ? 2 : 0, sr.graph = graph;
   if (graph) {
     const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_), pid},
+    // (rs: a decode-path prompt step's row split — its calls read rs_split_ at capture; a step reaching past the split's
+    // reach shares maxpos_'s bucket with one wholly past it)
+    const long rs = rs_on_ ? rs_split_ : -1;
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_), pid, rs},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
