@@ -30,6 +30,7 @@
 // verify vs prompt chunk) is the caller's flag, never inferred from M.
 #pragma once
 #include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -268,6 +269,15 @@ class Engine {
   // (the binding's: e.g. torch's cached blocks), then the heap's free pages back to the system (malloc_trim — rank 0:
   // the server's Python heap too)
   double mem_reclaim(const std::function<void()>& also = {});
+  // the stall watch (server/stall.py, another thread while a call made no progress for long; DeepSeek-V4.1's form):
+  // stall_info — the binding's phase (stall_note), the last steps (kind, rows, sequences, slots and positions, eager /
+  // decode path / lanes, graph, launched or not, how long ago), the last draft call, the last op a plan launched, the
+  // transport's call counts, the KV pool: no CUDA call, no lock, racy reads (a log). stall_streams — cudaStreamQuery of
+  // the main, side and P4880 streams (a CUDA call: last; it may wait where the stuck call holds the driver).
+  // stall_note: a string literal naming what the binding's call is doing now (kv_pool_init's warm-up parts …)
+  std::string stall_info() const;
+  std::string stall_streams() const;
+  void stall_note(const char* what) { snote_.store(what, std::memory_order_relaxed); }
   // P3241's factor (server/lrbuild.py; M, collective): every rank checks dir's files (dir "" = none on this rank), then
   // all attach or none — → "" attached on every rank, else why not (the same on every rank). tag: a number of the
   // rank's factor (lr_b.bin's sha256, 24 bits) — ranks with different factors are logged (each still attaches its own)
@@ -488,6 +498,21 @@ class Engine {
   double draft_graph_gib_ = 0;    // … and one's size at most (GiB)
   bool warm_pinned_ = false;      // warm_end ran: mem_reclaim keeps the warm-up's graphs
   long graphs_said_ = 0;
+  // the stall watch's records (step(): plain stores into a ring of 4, the seq last; the draft calls: their count, start
+  // and return; stall_info reads them racily)
+  struct StepRec {
+    long seq = 0;
+    int kind = 0, M = 0, B = 0, R = 0, mode = 0, graph = 0, launched = 0;  // kind 0 prompt 1 decode 2 verify; mode
+    int slot[4] = {-1, -1, -1, -1}, pos0[4] = {0, 0, 0, 0}, n[4] = {0, 0, 0, 0};  // 0 eager 1 decode path 2 lanes
+    double t = 0;  // steady seconds at its start
+  };
+  StepRec srec_[4];
+  std::atomic<long> sseq_{0};
+  std::atomic<long> dseq_n_{0}, ddone_n_{0};  // draft calls begun / returned
+  std::atomic<int> dB_{0};
+  std::atomic<double> dt_{0};                 // the last draft call's start (steady seconds)
+  std::atomic<const char*> snote_{nullptr};
+  void draft_rec(bool begin, int B);
   // taps
   std::vector<int> tap_rows_;
   int* d_tap_rows_ = nullptr;

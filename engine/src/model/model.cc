@@ -614,6 +614,16 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   if (!ciq.empty()) ci_begin(ciq, pos, slot, prefill, verify);  // (after the flush: the save holds the committed state)
+  {  // the stall watch's record of this step (plain stores into the ring, the seq last: stall_info reads them racily)
+    const long sq = sseq_.load(std::memory_order_relaxed) + 1;
+    StepRec& sr = srec_[sq & 3];
+    sr.kind = prefill ? 0 : verify ? 2 : 1, sr.M = M, sr.B = B, sr.R = 0, sr.mode = sr.graph = sr.launched = 0;
+    for (int b = 0; b < 4; b++)
+      sr.slot[b] = b < B ? slot[b] : -1, sr.pos0[b] = b < B ? pos[ss[b]] : 0, sr.n[b] = b < B ? ss[b + 1] - ss[b] : 0;
+    sr.t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    sr.seq = sq;
+    sseq_.store(sq, std::memory_order_release);
+  }
   prof_hooks(0, !prefill && verify);
   mtp_before_step(ids, pos, slot, ss, verify);
   // the step's host arrays
@@ -1016,6 +1026,8 @@ void Engine::run_step() {
   prog_.set_row(b_->bUL, long(lat_mix_ ? kUJoin : kHidden) * 2);
   const auto& P = prog_.plan(M, pm);
   prof_hooks(1, !prefill_ && verify_);
+  StepRec& sr = srec_[sseq_.load(std::memory_order_relaxed) & 3];  // (the stall watch: this step's form)
+  sr.R = R_, sr.mode = mode == kDec ? 1 : mode == kLanes ? 2 : 0, sr.graph = graph;
   if (graph) {
     const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
     prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(vpart_), long(idx_dense_), pid},
@@ -1023,6 +1035,7 @@ void Engine::run_step() {
   } else {
     prog_.exec(P);
   }
+  sr.launched = 1;
   prof_hooks(2, !prefill_ && verify_);
   if (rs_on_) rs_have_slot_ = rs_slot_, rs_have_gen_ = kv_gen_[rs_slot_], rs_have_ = rs_p0_ + rs_split_;
   if (fk_on_) fk_have_slot_ = rs_slot_, fk_have_gen_ = kv_gen_[rs_slot_], fk_have_ = rs_p0_ + M;
@@ -1204,7 +1217,9 @@ SpecTarget Engine::target() {
     if (mtp_ && spec) {
       for (const MtpRowsT& m : mrows_)
         if (m.n == 0) hold_pos_[m.slot] = -1;  // (the drafter's held row is the source)
+      draft_rec(true, int(q.size()));
       mtp_->draft(q, HN_, kHidden, mrows_, *spec);
+      draft_rec(false, 0);
       mrows_open_ = false;
       return;
     }
@@ -1257,7 +1272,9 @@ void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   for (size_t b = 0; b < q.size(); b++) hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
 #if M5F_MTP
   if (mtp_ && spec) {
+    draft_rec(true, int(q.size()));
     mtp_->draft(q, HN_, kHidden, mrows_, *spec);
+    draft_rec(false, 0);
     return;
   }
 #endif
@@ -1454,6 +1471,80 @@ double Engine::mem_reclaim(const std::function<void()>& also) {
     if (also) also();
     malloc_trim(0);
   });
+}
+
+// ---- the stall watch (server/stall.py: another thread, while a call made no progress for long) -----------------------
+void Engine::draft_rec(bool begin, int B) {
+  if (!begin) {
+    ddone_n_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  dB_.store(B, std::memory_order_relaxed);
+  dt_.store(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
+  dseq_n_.fetch_add(1, std::memory_order_release);
+}
+
+std::string Engine::stall_info() const {
+  static const char* kKind[3] = {"prompt", "decode", "verify"};
+  static const char* kMode[3] = {"eager", "decode path", "lanes"};
+  std::string o;
+  char b[512];
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const char* note = snote_.load(std::memory_order_relaxed);
+  std::snprintf(b, sizeof b, "rank%d · the binding: %s\n", c_.rank, note ? note : "(no note)");
+  o += b;
+  const long last = sseq_.load(std::memory_order_acquire);
+  for (long q = std::max(1L, last - 3); q <= last; q++) {
+    const StepRec& r = srec_[q & 3];
+    std::string sq;
+    for (int i = 0; i < std::min(r.B, 4); i++)
+      sq += " " + std::to_string(r.slot[i]) + "@" + std::to_string(r.pos0[i]) + "+" + std::to_string(r.n[i]);
+    if (r.B > 4) sq += " …";
+    std::snprintf(b, sizeof b, "rank%d · step %ld · %s · %d rows · %d sequence(s) (slot@position+rows:%s) · %d logit rows · "
+                  "%s%s · %s · started %.1f s ago\n", c_.rank, r.seq, kKind[std::clamp(r.kind, 0, 2)], r.M, r.B,
+                  sq.c_str(), r.R, kMode[std::clamp(r.mode, 0, 2)], r.graph ? ", graph" : "",
+                  r.launched ? "launched" : "NOT launched yet (the host is inside it)", now - r.t);
+    o += b;
+  }
+  if (!last) o += "rank" + std::to_string(c_.rank) + " · no step yet\n";
+  const long dn = dseq_n_.load(std::memory_order_acquire), dd = ddone_n_.load(std::memory_order_relaxed);
+  std::snprintf(b, sizeof b, "rank%d · draft calls %ld begun, %ld returned · the last: %d sequence(s), started %.1f s ago\n",
+                c_.rank, dn, dd, dB_.load(std::memory_order_relaxed), dn ? now - dt_.load(std::memory_order_relaxed) : 0.0);
+  o += b;
+  int layer, op, coll;
+  const char* name;
+  stall_crumbs(&layer, &op, &name, &coll);
+  std::snprintf(b, sizeof b, "rank%d · last op a plan launched: %s%s (table %d, layer %d)\n", c_.rank, name ? name : "none",
+                coll ? " — its collective" : "", op, layer);
+  o += b;
+  const std::string cs = comm_ ? comm_->stall_state() : std::string();
+  o += "rank" + std::to_string(c_.rank) + " · transport · " + (cs.empty() ? "NCCL only" : cs) + "\n";
+  if (cache_ && cache_->pooled()) {
+    std::snprintf(b, sizeof b, "rank%d · KV pool %zu of %zu chunks free\n", c_.rank, cache_->free_chunks(),
+                  cache_->total_chunks());
+    o += b;
+  }
+  return o;
+}
+
+std::string Engine::stall_streams() const {
+  std::string o = "rank" + std::to_string(c_.rank) + " · streams (cudaStreamQuery):";
+  auto q = [&](const char* n, cudaStream_t s) {
+    // (a stream inside a graph capture is not queried: cudaStreamQuery there would invalidate the capture — a warm-up's
+    // or a new step graph's; cudaStreamIsCapturing is legal during one)
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+      o += std::string(" ") + n + " capturing";
+      return;
+    }
+    const cudaError_t e = cudaStreamQuery(s);
+    o += std::string(" ") + n + (e == cudaSuccess ? " idle" : e == cudaErrorNotReady ? " BUSY" : " error");
+  };
+  q("main", s_);
+  for (int i = 1; i <= Program::kMaxSides; i++) q(("side" + std::to_string(i)).c_str(), prog_.side(i));
+  if (rd_s_) q("P4880", rd_s_);
+  return o;
 }
 
 void Engine::warm() {

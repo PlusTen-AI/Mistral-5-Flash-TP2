@@ -28,6 +28,7 @@
 #include "core/names.h"
 #include "core/spec.h"
 #include "core/stage.h"
+#include "core/stall.h"
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
@@ -432,6 +433,11 @@ void warm_serving() {
   int rounds = 0;
   for (double temp : {1.0, 0.0}) {
     for (int B : Bs) {
+      static const char* kNote[2][3] = {{"kv_pool_init · warm-up serving rounds · T 1 · B 1", "kv_pool_init · warm-up serving "
+                                         "rounds · T 1 · B 4", "kv_pool_init · warm-up serving rounds · T 1 · B slots"},
+                                        {"kv_pool_init · warm-up serving rounds · T 0 · B 1", "kv_pool_init · warm-up serving "
+                                         "rounds · T 0 · B 4", "kv_pool_init · warm-up serving rounds · T 0 · B slots"}};
+      g_e->stall_note(kNote[temp == 0.0][B == 1 ? 0 : B == 4 ? 1 : 2]);
       CUDA_CHECK(cudaDeviceSynchronize());
       const double a = mem_available_gib(), dv = dev_free_gib(), ra = rss_anon_gib();
       const long dg = draft_held();
@@ -495,6 +501,7 @@ void warm_serving() {
     if (!fits) {
       parts += " · long prompt skipped (context or warm-up pool room)";
     } else {
+      g_e->stall_note("kv_pool_init · warm-up serving rounds · the long prompt (17,409 positions)");
       CUDA_CHECK(cudaDeviceSynchronize());
       const double a = mem_available_gib(), dv = dev_free_gib(), ra = rss_anon_gib();
       const long dg = draft_held();
@@ -743,13 +750,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // post-load check
   m.def("kv_pool_init", [](double reserve, double max_gib, bool warm) {
     if (warm) {
+      g_e->stall_note("kv_pool_init · warm-up · the serving shapes' eager runs and graph captures (Engine::warm)");
       g_e->warm();
       g_sq.clear(), g_first.clear();  // (every slot was reset)
       warm_serving();
     }
-    return g_e->kv_pool_init(reserve, max_gib);
+    g_e->stall_note("kv_pool_init · the pool and the post-load check (collectives)");
+    const size_t n = g_e->kv_pool_init(reserve, max_gib);
+    g_e->stall_note("serving (kv_pool_init returned)");
+    return n;
   }, py::arg("reserve_gib"), py::arg("max_gib") = 0.0, py::arg("warm") = false, nogil());
   m.def("kv_on", []() { return g_e->caches().pooled(); });
+  // the stall watch (server/stall.py, its own thread while a call made no progress for long — never mirrored)
+  m.def("stall_info", []() { return g_e ? g_e->stall_info() : std::string(); }, nogil());
+  m.def("stall_streams", []() { return g_e ? g_e->stall_streams() : std::string(); }, nogil());
+  m.def("stall_stacks", [](int fd) { return stall_stacks(fd, g_e ? g_e->cfg().rank : -1); }, nogil());
   m.def("kv_need", [](long t) { return g_e->kv_need(t); });
   m.def("kv_held", [](int s) { return g_e->kv_held(s); });
   m.def("kv_sole", [](int s) { return g_e->kv_sole(s); });

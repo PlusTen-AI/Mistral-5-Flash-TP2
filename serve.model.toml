@@ -99,6 +99,12 @@ memory_free_gib = 5   # 12-31: 6 → 5 (the user), after m5f-mem2's memory fixes
 # pool is the room already: 8.0 → ~7.5 GiB ≈ 1.85M). 16,384 is ~60 ms per 8,192 tokens faster again on long prompts
 # (16,384 @0 5,219 ms = 2,609 per 8,192) but takes +1.72 GiB: pool ≈ 2.00M on A–B, ≈ 1.54M on C–D
 chunk = 12288
+# the stall watch (serve.toml server.stall_s): on — 12-31 an intermittent start hang (both ranks inside kv_pool_init's
+# warm-up, GPUs 96 %) left no line saying where each rank stood; an engine call without progress for 300 s now logs it
+# on both ranks (the binding's phase, the last steps and draft calls, the last op launched, the transport's counts,
+# every thread's native stack, the streams). A log only: the server keeps waiting. The longest normal call is the start's
+# kv_pool_init (warm-up ≈ 50 s); a prompt chunk takes a few seconds
+stall_s = 300
 
 [model]
 # The model's own section (server/model.py init_extra → the engine's cfg.extra).
