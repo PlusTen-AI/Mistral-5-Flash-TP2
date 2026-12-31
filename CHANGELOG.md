@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.28 — 2026-12-31
+- common: stall watch: every line of a later stall block printed too
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.27 — 2026-12-31
 - the stall watch on (`server.stall_s = 300`, a log only — nothing is killed): an engine call without progress for 300 s is logged on both ranks with the engine's own view (`stall_info`: the start's warm-up part it is in, its last steps and draft calls, the last op it launched, the transport's counts, the KV pool), every thread's native stack (`stall_stacks`) and the streams' state (`stall_streams`; a stream inside a graph capture is not queried) — so an intermittent start hang shows where each rank stands. No change to the steps or their bits.
 
