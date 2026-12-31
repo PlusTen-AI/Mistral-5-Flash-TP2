@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.25 — 2026-12-31
+- common: an idle server keeps no CPU core spinning: memory and disk checks no longer wake rank 1's link spinner (TP2)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.24 — 2026-12-31
 - README: the speed tables re-measured on 1.0.23 (prompts at exact sizes, replies up to 8,192 tokens); no engine change.
 
