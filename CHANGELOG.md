@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.23 — 2026-12-31
+- common: fix: TP1 starts again (a one-rank gather buffer was 2 floats short; TP2 unchanged)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.22 — 2026-12-31
 - memory: the KV pool ≈ 2.2M tokens a pair (was ≈ 2.0M), the same speed and the same bits: the prompt attention's key-row copies use the hardware bulk copy that links no driver routine, so the first prompt no longer grows the CUDA stack by ≈ 1 GiB a rank (P4927); the EXL3 library is loaded only when a linear needs it (the FITQ pack has none) and the engine is built uncompressed, −0.8 GiB of host memory a rank; NCCL is set up only at a first NCCL call, which Flash never makes (its collectives are RDMA), −0.4 GiB a rank.
 - memory: `server.memory_free_gib` 6 → 5 (the start check still leaves ≥ 2 GiB after the decode graphs).
