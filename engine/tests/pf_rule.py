@@ -21,6 +21,7 @@ PF_RULE = (
     "gdp_pf_chunk",  # P2966: the GDP prefill core in cuDNN Frost's chunked form (common kernels/delta delta_pfc.cuh)
     "dsa_rsplit",  # P4820: the DSA prompt rows' attention in one pass over the whole list (no rank fold; kernels/dsa)
     "dsa_rs_long",  # P4872: P4820's reach 262,144 (rows 131,072 … 262,143; its stages made at init, switched at run time)
+    "gdp_owo",  # P4861: every prompt row's gdp.wo on the whole wo (one chain over K 2560; its weights loaded at init)
 )
 REF_CHANGE = ("gdp_pf_chunk",)  # P2966: the reference made with m5f_ref.py --gdp-pf frost
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -150,8 +150,8 @@ std::vector<torch::Tensor> thr_pick(torch::Tensor cand, torch::Tensor x, torch::
 std::vector<long> thr_layout() {
   return {n::kThrRow, n::kThrSort, n::kThrRec, n::kThrFx2, n::kThrFx, n::kThrWin, n::kThrWx2, n::kThrWx};
 }
-// idx_ws_bytes for `rows` rows at max_pos (two ranks, prefill)
-long ws_bytes(int rows, int max_pos) { return long(n::idx_ws_bytes(rows, max_pos, 2, true)); }
+// idx_ws_bytes for `rows` rows at max_pos (nrank ranks — two unless given —, prefill)
+long ws_bytes(int rows, int max_pos, int nrank) { return long(n::idx_ws_bytes(rows, max_pos, nrank, true)); }
 // the select's stages (core/stage.h, sync mode 2): staged(true) clears the table and starts the clock on this stream;
 // staged(false) → [(stage, ms)] since, and the stages stop synchronizing
 std::vector<std::pair<std::string, double>> staged(bool start) {
@@ -188,5 +188,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("thr_layout", &thr_layout);
   m.def("staged", &staged);
   m.def("score_ko", [](int ko) { n::idx_score_ko(ko); });
-  m.def("ws_bytes", &ws_bytes);
+  m.def("ws_bytes", &ws_bytes, pybind11::arg("rows"), pybind11::arg("max_pos"), pybind11::arg("nrank") = 2);
+  m.def("tight_rank", [](int r) { n::idx_tight_rank(r); });
 }

@@ -240,5 +240,7 @@ int idx_score_ld(int max_pos, int rank, int nrank);
 void idx_force_path(int path);
 // tests: k_score's form (−1 by P1447 idx_score_pipe; 0 the base, 8 the pipelined form — score.cuh KO)
 void idx_score_ko(int ko);
+// tests: P2126 idx_tight's T0 rank in the pilot (0: the rule; e.g. 1 sends every long row down the per-row fallback)
+void idx_tight_rank(int r);
 
 }  // namespace PLUS_NS

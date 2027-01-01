@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.34 — 2027-01-01
+- speed: P4861 gdp_owo on again, now chosen by row kind: every prompt step (any size, cold or from the prefix cache) takes the whole-wo form, generated rows the halves — the same reply cold or warm; an 8,192-token chunk −23 / −32 ms at 0 / 122,880, 0.16 GiB a rank more weights
+- speed: long prompts: the indexer's top-2048 pick takes a small pilot and one pass (P2126 idx_tight; a rare short row is redone in full) — the same picks; at 122,880 the pick 221 → 165 ms an 8,192-token chunk
+- common: server: `response_format` together with `tools` is no longer refused (400): with `tool_choice` required or a named tool the call is forced and the schema set aside; with `auto` on engines that guide calls the reply is either a call or the schema's JSON
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.33 — 2027-01-01
 - fix: a prompt read again from the prefix cache now gives the same reply as the first, cold read — P4861 gdp_owo off by default (its whole-wo form ran only in large prompt steps, so a short step after a restore rounded the GDP output differently); prefill ≈ +1 % (+16 / +30 ms an 8,192-token chunk at 0 / 122,880), 0.16 GiB a rank less weights
 - common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)

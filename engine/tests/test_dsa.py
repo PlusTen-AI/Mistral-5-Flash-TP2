@@ -26,12 +26,18 @@ DeepGEMM logits, the exact softmax).
      rank's list = the dense path's, entry for entry; µs a call (median of 5, rank 0, the engine's 512 MiB workspace)
      and its synchronized stages (idx.sample / idx.t0 / idx.cands / idx.csel). (Nano's P2973 idx_score_rp is not built
      for 8 indexer heads.)
+  TIGHT (--tight: only this) P2126 idx_tight against the sampled path it replaces (P2110 / P2113 / P2972 / P2975 as set)
+     and the dense path, on one slot of 264,193 tokens (and one of 20,000): the position split's lanes (2 ranks, 2048
+     rows) at 8,192 (path 1 forced), 122,880, 129,024 and 262,144; P1448's form (nrank 1 over every key, each rank
+     its half of a 2048-row lane) at 8,192 and 122,880; two sequences in one call; the fallback forced (T0 rank 1:
+     every long row rescored by k_rowfix8; rank 2^30: T0 0, every entry a candidate) — each rank's CAND and the merged
+     IDX / CNT bitwise; µs of both forms (median of 5, rank 0, the engine's 512 MiB workspace) and their stages
   RCP (--rcp: dec16 and pf8k only, then this) P4867 dsa_rcp against FlashMLA's own expressions built as the fork
      builds them (bind/flashmla_ref_k.cu, --use_fast_math): the output scale o · __fdividef(1, l) == MqaPol's
      o · rcp(l) bitwise on every fp32 l in [1, 2^16) (random o; the old IEEE o / l: the values that differ), the
      rank merge's (Σ w p) · (1.0f / den) == k_merge's lse_mix<2, true> bitwise on both steps' partials; the
      attention's partials and merged o with the patch off vs on: the elements that differ
-  python3 engine/tests/test_dsa.py [--lc | --rcp]     (dev container, one GPU)"""
+  python3 engine/tests/test_dsa.py [--lc | --tight | --rcp]     (dev container, one GPU)"""
 import functools
 import math
 import os
@@ -601,6 +607,99 @@ def m_ws_row(max_pos):  # bytes a row of idx_ws_bytes at this position (two rank
     return int(m.ws_bytes(1, max_pos))
 
 
+# ======================================================================================================================
+# TIGHT (--tight): P2126 idx_tight — lists bitwise vs the sampled path and the dense path, µs of both
+# ======================================================================================================================
+def tight():
+    CAPT = 266240                      # tokens a slot can hold (1040 pages of 256: 520 a rank)
+    LT = CAPT // NR
+    ctx = [264193, 20000]              # slot 0: rows up to 264,191; slot 1: a short one
+    keys = [torch.zeros(2 * LT // 64, 8448, dtype=torch.uint8, device=dev) for _ in range(NR)]
+    KG = torch.zeros(2 * CAPT // 64, 8448, dtype=torch.uint8, device=dev)  # nrank 1: every key (P1448's view)
+    w = (1 + 0.1 * torch.randn(ID, device=dev)).to(torch.bfloat16)
+    b = (0.1 * torch.randn(ID, device=dev)).to(torch.bfloat16)
+    for sl, n in enumerate(ctx):
+        for a in range(0, n, 16384):
+            c = min(16384, n - a)
+            ik = bf16r(c, ID, 2.0)
+            slv = torch.full((c,), sl, dtype=torch.int32, device=dev)
+            ps = torch.arange(a, a + c, dtype=torch.int32, device=dev)
+            for r in range(NR):
+                m.kstore(ik, w, b, slv, ps, keys[r], LT // 64, r, NR)
+            m.kstore(ik, w, b, slv, ps, KG, CAPT // 64, 0, 1)
+    torch.cuda.synchronize()
+    print(f"[dsa] tight context built ({time.time() - T0:.0f} s)")
+    dflt = m.patch_on("idx_tight")
+
+    def views(form):  # (keys, slot_blocks, rank, nrank) of each list this form makes
+        if form == "ps":
+            return [(keys[r], LT // 64, r, NR) for r in range(NR)]
+        return [(KG, CAPT // 64, 0, 1)]
+
+    def run(name, form, seqs_list, timed_=False, forced=(1, 1 << 30)):
+        # seqs_list: one seqs a call (ps: both ranks take the same call; fk: each rank its own call over every key)
+        calls = []
+        for i, seqs in enumerate(seqs_list):
+            M = sum(x[3] for x in seqs)
+            max_pos = max(p0 + n - 1 for _, p0, _, n in seqs)
+            sq = torch.tensor(seqs, dtype=torch.int32, device=dev)
+            q8, wq = m.query(bf16r(M, IH * ID, 2.0), bf16r(M, IH, 4.0))
+            vs = views(form)
+            wsr = (512 << 20) // max(1, int(m.ws_bytes(1, max_pos, vs[0][3])))
+            calls.append((M, max_pos, sq, q8, wq, vs, wsr))
+
+        def sel(call, v, path, on):
+            M, max_pos, sq, q8, wq, vs, wsr = call
+            m.set_patch("idx_tight", on)
+            out = m.select(q8, wq, sq, max_pos, True, v[0], v[1], v[2], v[3], path, wsr)
+            m.set_patch("idx_tight", dflt)
+            return out
+
+        ok = True
+        msg = []
+        for call in calls:
+            M, max_pos, sq, q8, wq, vs, wsr = call
+            ref = [sel(call, v, 0, False) for v in vs]      # the dense path
+            old = [sel(call, v, 1, False) for v in vs]      # the sampled path (as set)
+            arms = [("new", 0)] + [(f"r{r}", r) for r in forced]
+            for an, rk in arms:
+                m.tight_rank(rk)
+                new = [sel(call, v, 1, True) for v in vs]
+                m.tight_rank(0)
+                same = all(torch.equal(new[i], old[i]) and torch.equal(new[i], ref[i]) for i in range(len(vs)))
+                mi = [m.merge(torch.stack(x), sq, M) for x in (new, old)]
+                same_m = torch.equal(mi[0][0], mi[1][0]) and torch.equal(mi[0][1], mi[1][1])
+                ok = ok and same and same_m
+                msg.append(f"{an}: CAND {'=' if same else '≠'} old = dense, IDX/CNT {'=' if same_m else '≠'}")
+        res(f"TIGHT {name}", ok, f"{len(calls)} call(s) × {len(calls[0][5])} list(s) · " + "; ".join(msg[:3])
+            + (f" (+{len(msg) - 3})" if len(msg) > 3 else ""))
+        if timed_:
+            call = calls[0]
+            v = call[5][0]
+            for an, on in (("old", False), ("new", True)):
+                us = timed(lambda: sel(call, v, 1, on))
+                torch.cuda.synchronize()
+                m.set_patch("idx_tight", on)
+                m.staged(True)
+                m.select(call[3], call[4], call[2], call[1], True, v[0], v[1], v[2], v[3], 1, call[6])
+                parts = m.staged(False)
+                m.set_patch("idx_tight", dflt)
+                print(f"[dsa] TIGHT {name} µs {an}: {us:.0f} · {min(call[0], call[6])} rows a pass · stages "
+                      + " ".join(f"{w_} {x * 1e3:.0f}" for w_, x in parts))
+
+    run("ps 8192 (path 1 forced)", "ps", [[(0, 8192, 0, 2048)]], forced=(1,))
+    run("ps 122880", "ps", [[(0, 122880, 0, 2048)]], forced=(1, 1 << 30))
+    run("ps 129024", "ps", [[(0, 129024, 0, 2048)]], timed_=True, forced=())
+    run("ps 262144", "ps", [[(0, 262144, 0, 2048)]], timed_=True, forced=(1,))
+    run("fk 8192 (path 1 forced)", "fk", [[(0, 8192, 0, 1024)], [(0, 9216, 0, 1024)]], forced=(1,))
+    run("fk 122880", "fk", [[(0, 122880, 0, 1024)], [(0, 123904, 0, 1024)]], timed_=True, forced=(1,))
+    run("ps two sequences", "ps", [[(1, 16000, 0, 512), (0, 122880, 512, 512)]], forced=(1,))
+
+
+if "--tight" in sys.argv:
+    tight()
+    print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")
+    sys.exit(1 if FAIL else 0)
 if "--lc" in sys.argv:
     lc()
     print(f"[dsa] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all ok'} ({time.time() - T0:.0f} s)")

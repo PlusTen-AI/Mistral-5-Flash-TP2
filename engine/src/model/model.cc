@@ -930,16 +930,14 @@ void Engine::run_step() {
     }
   }
   rwp_step_ = mode == kLanes && pm.sp;  // (core/program's SP needs even lanes too: a superset — copies, same rows)
-  // P4861 gdp_owo: its plan form (gdp.q8's exchange, gdp.wo row-owned) only in a lanes plan with SP and the whole wo
-  // loaded — the gate the plans read (keyed by the patch state), set every step
-  // (its gdp.wo is row-owned: each rank calls it on its SP part of a lane, ⌈rows / 2⌉ or ⌊rows / 2⌋ rows — kernels/fitq's
-  // operand call takes only prompt-size calls, M > kPfOpMinRows: a lane of ≤ 129 rows, e.g. 1,640 rows in lanes
-  // 512 / 512 / 512 / 104, a part of 52 — would stop the engine. Such a step takes the base gdp.wo, as an eager step)
-  bool owo_fit = true;
-  if (rwp_step_)
-    for (int k = 0; k < lanes_.n(); k++)
-      if (lanes_.rows(k) / 2 <= kPfOpMinRows) owo_fit = false;
-  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && rwp_step_ && owo_loaded_ && owo_fit);
+  // P4861 gdp_owo: its form (gdp.q8 + its gather, gdp.wo on the whole wo, no all-reduce of U) in EVERY prompt step —
+  // lanes with or without SP, eager, the decode path's ≤ 64 rows, packed — with the whole wo loaded: a prompt row's
+  // GDP output one chain over K 2560 whatever step holds it (cold = warm, alone = packed); generated steps (decode /
+  // verify / draft) the input halves + all-reduce. The gate the plans read (keyed by the patch state), set every step.
+  // (A row-owned call of a lanes SP plan takes ⌈rows / 2⌉ or ⌊rows / 2⌋ rows — 52 at 1,640 rows in lanes 512 / 512 /
+  // 512 / 104 — and a non-SP call every row of its lane or step: ≤ 64 rows by common FitqOp8::dec's decode kernel, the
+  // same bits as the prompt GEMM's)
+  patch::set(patch::gdp_owo_step, patch::on(patch::gdp_owo) && prefill_ && owo_loaded_);
   // P1448 dsa_fk: a P4836 step run in lanes with SP (its rows the lanes' parts) — the stage from fk_from_
   fk_on_ = false;
   // (its key stages hold positions below kRsMaxPos: a P4872 step reaching past them takes the threshold exchange — the

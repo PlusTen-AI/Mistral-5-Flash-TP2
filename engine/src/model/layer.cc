@@ -289,9 +289,11 @@ void Engine::build_program() {
   };
   auto no_plain = [] { return !patch::on(patch::ar_wres); };  // (P4871: the op's all-reduce in ar.mix / ar.ffn)
 
-  // P4861 gdp_owo: this call runs P4864's form (a lanes plan's call with the gate on: gdp.q8 for every lane row, gdp.wo
-  // on this rank's SP rows)
-  auto owo = [this](const PCtx& c) { return prefill_ && c.lane >= 0 && patch::on(patch::gdp_owo_step); };
+  // P4861 gdp_owo: this call runs P4864's form — every prompt step's call with the gate on (model.cc: a prompt step, the
+  // whole wo loaded — a row's form by its kind, never by M, lane or plan): gdp.q8 for every row of the call, gdp.wo on
+  // its rows (a lanes SP plan: this rank's SP part of the lane; eager / decode-path / lanes without SP: every row of the
+  // call, on both ranks). Generated rows (decode / verify / draft) keep the input halves + all-reduce
+  auto owo = [this](const PCtx& c) { return prefill_ && patch::on(patch::gdp_owo_step); };
   // ---- GDP mixer (40 blocks): the input projections (this rank's 20 heads: four EXL3 linears into Y's columns, the
   // bf16 [w_decay ‖ w_beta] into DB) → the core → wo (EXL3, input half) → all-reduce
   auto gdp_ops = [&](std::vector<POp>& v, int ub) {
@@ -435,10 +437,15 @@ void Engine::build_program() {
       };
       v.push_back(o);
     }
-    // P4861 gdp_owo (P4864's steps: a lanes plan with SP, the whole wo loaded): this rank's heads of every lane row as
-    // the whole wo's A8 operand blocks (gdp.q8, the slot OQS) → the row exchange (each rank the peer's slot of its own
-    // SP rows, OQ8) → gdp.wo row-owned (core/program POp::sp_own: its own rows, every head — its all-reduce not issued;
-    // wr.attn, an SP op, reads U's own rows). Every other plan: gdp.q8 does nothing, its gather is never issued
+    // P4861 gdp_owo (P4864's steps: every prompt step, the whole wo loaded): this rank's heads of every row of the call
+    // as the whole wo's A8 operand blocks (gdp.q8, the slot OQS) → its gather (OQ8: both ranks' slots of a row) → gdp.wo
+    // on the whole wo, U complete — its all-reduce (and P4871's ar.mix) not issued (PColl::off); wr.attn's step runs on
+    // U (the boundary op's call, not ar.mix's kernel). In a lanes plan with SP the gather is the row exchange (each
+    // rank the peer's slot of its own SP rows) and gdp.wo runs row-owned (core/program POp::sp_own: its own rows, every
+    // head; wr.attn, an SP op, reads U's own rows); in eager, decode-path and non-SP lanes plans the gather holds every
+    // row of the call and gdp.wo runs them all on both ranks (the same calls per row: fitq_linear_n on the given
+    // operand — above 64 rows the prompt GEMM, at ≤ 64 common FitqOp8::dec's decode kernel: the same bits). Generated
+    // steps: gdp.q8 does nothing, its gather is never issued
     {
       POp o = op("gdp.q8", {b.bCORE}, {b.bOQS}, Rows::kHeads);
       o.prompt_none_off = patch::gdp_owo_step, o.dec_none = true;
@@ -449,8 +456,7 @@ void Engine::build_program() {
                 g.wo_r1.on() ? g.wo_r1.z : nullptr, R0(c, b_->OQS, kGdpOqSlot), kGdpOqSlot, c.n, c.s);
       };
       o.coll.kind = PColl::kGather, o.coll.reads = {b.bOQS}, o.coll.writes = {b.bOQ8};
-      o.coll.need = patch::gdp_owo_step, o.coll.xchg = patch::gdp_owo_step;
-      o.coll.on = [] { return false; };  // (decode plans: never)
+      o.coll.need = patch::gdp_owo_step, o.coll.xchg = patch::gdp_owo_step;  // (every plan while the gate is on)
       o.coll.pieces = [this, R0](const PCtx& c, AgPiece* pc) {
         pc[0] = AgPiece{R0(c, b_->OQS, kGdpOqSlot), R0(c, b_->OQ8, kGdpOqRow), kGdpOqSlot, kGdpOqRow, 0, kGdpOqSlot,
                         kGdpOqSlot};
@@ -464,12 +470,12 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const int lu = ldu(c.layer);
-        if (owo(c)) {  // P4861: this rank's SP rows, the whole wo on the exchanged operand — U complete
+        if (owo(c)) {  // P4861: the call's rows (SP: its own), the whole wo on the gathered operand — U complete
           const GdpLin& g = BW(c.layer).g;
           uint8_t* q = R0(c, b.OQ8, kGdpOqRow);
           gdp_oq8_join(q, kGdpOqRow, c.n, c.s);
           const FitqCall fc{&g.wof.f, R0(c, b.CORE, kGdpCore), kGdpCore, R0(c, b.U, lu), lu};
-          const FitqOp8 op8{q, kGdpOqRow};
+          const FitqOp8 op8{q, kGdpOqRow, 1};  // (dec: a call of ≤ 64 rows by the decode kernel — the same bits)
           if (!fitq_linear_n(&fc, 1, ek(), c.n, c.s, ews(c.sid), &op8))
             qlog::fail("model", "P4861: the whole gdp.wo not taken on its operand (%d rows)", c.n);
           if (g.wo_r1.on()) gdp_r1_owo(q, kGdpOqRow, g.wo_r1.q, g.wo_r1.c, R0(c, b.U, lu), lu, H, c.n, c.s);
@@ -481,6 +487,7 @@ void Engine::build_program() {
       o.weights = [this](int L, std::vector<L2Range>& v) { xw(W_.blocks[L].g.wo, v); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = ub;
       o.coll.on = no_plain;
+      o.coll.off = patch::gdp_owo_step;  // (P4861: U complete — no all-reduce in any plan)
       o.sp = true, o.sp_own = patch::gdp_owo_step;  // (P4861)
       o.coll.window = ub == b.bUL ? 2 : 0;  // (M5F_L2PF window 2: a GDP + MoE block's — it spans the routed experts)
       v.push_back(o);
@@ -495,6 +502,7 @@ void Engine::build_program() {
         &wf_mix_);
     mx.coll.window = ub == b.bUL ? 2 : 0;
     mx.coll.reads = {b.bLAT};  // (P4949: the side experts' latent partial in U's tail — joined before it)
+    mx.coll.off = patch::gdp_owo_step;  // (P4861: U complete — wr.attn runs its own step)
     v.push_back(mx);
   };
 

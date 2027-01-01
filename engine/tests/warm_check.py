@@ -34,6 +34,8 @@ ap.add_argument("--bisect", action="store_true", help="only the bisect arms: rea
 ap.add_argument("--owo", action="store_true", help="P4861 gdp_owo: the lanes forms with it off against the non-lanes forms; the copy target's top-1 of the last rows")
 ap.add_argument("--rt", action="store_true", help="real text (engine/tests/rt.txt: the tree's docs, READMEs, CHANGELOGs): NLL / top-1 / top-5 of the true next tokens over the last 64 rows in each step form, KL between forms")
 ap.add_argument("--owo-all", action="store_true", help="P4861 gdp_owo off in every step of every arm: lanes forms against the non-lanes forms of the same tokens (equal: P4861 the whole split)")
+ap.add_argument("--forms", action="store_true", help="P4861 gdp_owo ON (its row-kind form, session28 P3): the --owo-all groups at the defaults + a 1,640-row step (lanes 512 / 512 / 512 / 104: an SP part of 52 rows), then the default cold / warm pair; --forms-off P: each group again with patches P off (comma-separated; a same-bits patch: equal hashes)")
+ap.add_argument("--forms-off", default="")
 ap.add_argument("--rank", type=int, default=0)
 ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""))
 ap.add_argument("--port", type=int, default=29617)
@@ -154,11 +156,46 @@ def read_rows(P, sl, cuts, off=(), k=32):
     return [int(x) for x in lg.float().argmax(-1)], [s0 + r for r in rr]
 
 
+def tok2(i, n):
+    r = (1999 * (i + 1)) % len(d)
+    rot = d[r:] + d[:r]
+    return (rot * (n // len(rot) + 1))[:n]
+
+
+forms_ok = True
+if a.forms:
+    Q0, Q1, Q2 = tok2(0, 9120), tok2(1, 9221), tok2(2, 1640)
+    GR = [  # every step form of the same tokens — one hash a group (P4861 on: the owo arithmetic for every prompt row)
+        [("4129 lanes one", Q0[:4129], [4129]), ("4129 dec 4096+33", Q0[:4129], [4096, 4129])],
+        [("9120 lanes 7168+1952", Q0, [7168, 9120]), ("9120 eager 8192+928", Q0, [8192, 9120]),
+         ("9120 eager 8192+896 + dec 32", Q0, [8192, 9088, 9120])],
+        [("9221 lanes 7168+2053", Q1, [7168, 9221]), ("9221 8192+1024+5 dec", Q1, [8192, 9216, 9221])],
+        [("1640 lanes one (part 52)", Q2, [1640]), ("1640 eager 960+680", Q2, [960, 1640]),
+         ("1640 lanes 1600 (a 64-row lane: no SP) + dec 40", Q2, [1600, 1640])],
+    ]
+    say(f"[warm] forms: patches on: gdp_owo {E.patch_on('gdp_owo')} · pf_gdp_a8 {E.patch_on('pf_gdp_a8')} · "
+        f"pf_ffn_a8 {E.patch_on('pf_ffn_a8')}")
+    H0 = {}
+    for off in [()] + ([tuple(a.forms_off.split(","))] if a.forms_off else []):
+        tag = f"{'/'.join(off)} off" if off else "defaults"
+        for g in GR:
+            hs = []
+            for nm, P, cuts in g:
+                h = sha(read(P, 0, cuts, off))
+                hs.append((nm, h))
+                if nm.startswith("1640 lanes one") and not off:
+                    say(f"[warm] forms   {nm}: the last step {E.info()}")
+                if not off:
+                    H0[nm] = h
+                elif H0.get(nm) != h:
+                    forms_ok = False
+                    say(f"[warm] forms   {nm}: {tag} {h} ≠ defaults {H0.get(nm)}")
+            eq = len({h for _, h in hs}) == 1
+            forms_ok &= eq
+            say(f"[warm] forms {tag}: {' · '.join(f'{nm} {h}' for nm, h in hs)} → {'ALL SAME' if eq else 'DIFFERENT'}")
+    say(f"[warm] forms: {'every step form the same bits' if forms_ok else 'A SPLIT (see above)'}")
+
 if a.owo_all:
-    def tok2(i, n):
-        r = (1999 * (i + 1)) % len(d)
-        rot = d[r:] + d[:r]
-        return (rot * (n // len(rot) + 1))[:n]
     Q0, Q1 = tok2(0, 9120), tok2(1, 9221)
     OFF = ("gdp_owo",)
     GR = [  # groups that must hash the same with P4861 off everywhere
@@ -357,6 +394,8 @@ for i, n in enumerate(LENS):
                 shown += 1
                 if shown >= 24:
                     break
+if not forms_ok:
+    bad.append("forms")
 say(f"[warm] world {a.world} · {'ALL IDENTICAL (cold = warm, bitwise)' if not bad else 'DIFFERENT: ' + ','.join(bad)}")
 E.close()
 sys.exit(1 if bad and R0 else 0)

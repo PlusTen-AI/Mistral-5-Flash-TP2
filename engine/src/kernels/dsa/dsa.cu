@@ -23,6 +23,7 @@
 #include "kernels/misc/p380_pdl.cuh"
 #include "model/patches.h"
 #include "kernels/idxsel/csel2.cuh"
+#include "kernels/idxsel/tight.cuh"  // P2126 idx_tight: the pilot bound and the per-row fallback
 #include "kernels/idxsel/rsplit.cuh"  // P4820 dsa_rsplit: the row's whole list from the two shares
 #include "kernels/latent/keyfmt.cuh"
 #include "kernels/latent/pf.cuh"
@@ -397,6 +398,9 @@ int stride_for(int nmax) {
   while (4L * st * st * kDsaTop <= long(nmax)) st <<= 1;  // (2 st)² ≤ n / K
   return st;
 }
+// P2126 idx_tight (common idxsel/tight.cuh): T0's rank in the pilot — tests (idx_tight_rank) set it to send rows down
+// the per-row fallback (0: the rule, idxsel::tight_rank)
+int g_tight_r = 0;
 // the select's stages (the synchronized parts of step_prof / group_prof; nothing unless stages synchronize)
 #define IDX_CHK(s, what) chk_stage(s, what, 12288 + __LINE__)
 // one score pass (kernels/idxsel score.cuh): the base k_score — this rule's 8 heads fill its n8 tile (Nano's P2973
@@ -784,6 +788,41 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     }
     return;
   }
+  if (path == 1 && patch::on(patch::idx_tight)) {
+    // P2126 idx_tight (tight.cuh): the pilot (every 16th local entry) → T0 of about 2 · 2048 candidates a row, one
+    // pass over every entry appending those ≥ T0 (room: every entry), k_csel2 (the sampled path's exact top 2048), and
+    // the rows whose candidates fell short of 2048 again in full (k_rowfix8). A pass: T0 8 B, cnt 4, smx 4 a row, the
+    // candidates' okeys and tokens [P][ldc], the pilot's okeys [P][ldp]
+    constexpr int st = idxsel::kTightSt;
+    const int rk = g_tight_r > 0 ? g_tight_r : idxsel::tight_rank<R>();
+    const int np = (nmax + st - 1) / st, ldp = round_up(np, 4), ldc = round_up(nmax, 4);
+    const size_t per_row = size_t(ldp) * 4 + size_t(ldc) * sizeof(DsaCand) + 16;
+    const int P = int(std::min<size_t>(M, ws_bytes / per_row));
+    if (P < 1) qlog::fail("dsa", "select: workspace %zu B < one row (%zu B)", ws_bytes, per_row);
+    uint64_t* T0 = reinterpret_cast<uint64_t*>(w);
+    int* cnt = reinterpret_cast<int*>(w + size_t(P) * 8);
+    uint32_t* smx = reinterpret_cast<uint32_t*>(w + size_t(P) * 12);
+    uint32_t* ck = reinterpret_cast<uint32_t*>(w + size_t(P) * 16);
+    int* cg = reinterpret_cast<int*>(ck + size_t(P) * ldc);
+    uint32_t* Lk = reinterpret_cast<uint32_t*>(cg + size_t(P) * ldc);
+    for (int r0 = 0; r0 < M; r0 += P) {
+      const int rows = std::min(P, M - r0);
+      iscore<3>(np, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, Lk, ldp, nullptr, nullptr, nullptr, nullptr, 0, false,
+                true);
+      IDX_CHK(s, "idx.sample");
+      idxsel::k_t0p<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldp, seqs, B, r0, c.rank, c.nrank, st, rk, T0, cnt, smx);
+      IDX_CHK(s, "idx.t0");
+      iscore<2>(nmax, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, nullptr, 0, T0, cnt, ck, cg, ldc, false, true);
+      IDX_CHK(s, "idx.cands");
+      idxsel::k_csel2<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ldc, cnt, T0, smx, seqs, B, r0, c.rank, c.nrank,
+                                                              cand + (size_t)r0 * LL);
+      IDX_CHK(s, "idx.csel");
+      idxsel::k_rowfix8<R><<<std::min(rows, idxsel::kFixGrid), 256, 0, s>>>(q8, wq, seqs, B, r0, rows, K, cnt,
+                                                                           cand + (size_t)r0 * LL);
+      IDX_CHK(s, "idx.fix");
+    }
+    return;
+  }
   const idxsel::Plan p = idxsel::plan_of<R>(nmax, path == 1, path == 1 ? stride_for(nmax) : 0);
   const int P = int(std::min<size_t>(M, ws_bytes / p.per_row));
   if (P < 1) qlog::fail("dsa", "select: workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
@@ -876,6 +915,7 @@ void idx_merge(const DsaCand* cand, int nrank, const DsaSeq* seqs, int B, int M,
 }
 
 void idx_force_path(int path) { g_path = path; }
+void idx_tight_rank(int r) { g_tight_r = r; }
 void idx_score_ko(int ko) { g_score_ko = ko; }
 void dsa_pf_form(int form) { g_pf_form = form; }
 
