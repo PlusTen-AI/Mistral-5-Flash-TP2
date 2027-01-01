@@ -222,13 +222,13 @@ FITQ_ACT = ("a8", "a8_prefill")
 # (our EXL3 pack's was 65.01 / 77.95). Since 12-24 m5fvis the vision tower is split by columns (model/vision.h): rank 0
 # holds 1.53 GiB of it (was 3.16 + its 0.13 output / staging buffers) → − 1.76 (results/runs/2026-12-24-fitq/vision);
 # rank 1 1.64 + the 0.13 buffers and the uneven layers' extra block (+0.32) → rank 0's + 0.56
-ENGINE_GIB = 93.5 + 0.125 - 1.76 + 0.387 + 0.08 + 0.024 + 0.387 + 0.16  # (+ the A8 prompt decode cache, fitqp round 2:
+ENGINE_GIB = 93.5 + 0.125 - 1.76 + 0.387 + 0.08 + 0.024 + 0.387  # (+ the A8 prompt decode cache, fitqp round 2:
                                           # model.cc fitq_dcache_init, ≤ 127 MiB; + P4820 dsa_rsplit's stage, 396 MiB a rank
                                           # — load log 12-28 rel-check; + P4827 pf_gdp_a8: w_decay / w_beta on both ranks
                                           # 80 MB and QA8 + DBF 6,144 B a row outside P4821's arena, 4096 rows 0.024;
                                           # + P4872 dsa_rs_long: the stages to position 262,144, 396 MiB more a rank;
-                                          # + P4861 gdp_owo: the peer's input half of gdp.wo × 40, the load log 81.51 → 81.67
-                                          # GiB, C–D 12-31 m5f-pfG g2 — its OQS / OQ8 rows inside the arena's slack)
+                                          # P4861 gdp_owo (+0.16: the peer's input half of gdp.wo × 40) not counted —
+                                          # default off since 2027-01-01, nothing loaded)
 CHUNK_GIB = 2.0      # per 4096 chunk rows above 4096: step buffers (≈ 1.8× Nano's rows: H 5632, the wider GDP / DSA rows)
                      # + MoE scratch — estimate (the base layout: A–B 12-31 m5f-pfA c1, 16,448 against 8,256 rows +3.70 GiB
                      # at ready = 1.85 per 4096). With P4821 pf_arena (the default) a step row takes ~281 KB of buffers

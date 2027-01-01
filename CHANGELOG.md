@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.33 — 2027-01-01
+- fix: a prompt read again from the prefix cache now gives the same reply as the first, cold read — P4861 gdp_owo off by default (its whole-wo form ran only in large prompt steps, so a short step after a restore rounded the GDP output differently); prefill ≈ +1 % (+16 / +30 ms an 8,192-token chunk at 0 / 122,880), 0.16 GiB a rank less weights
+- common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.32 — 2026-12-31
 - common: rank 1 no longer keeps a second CPU core spinning while it serves (the command link's awake child removed; rank 0's wait at a round's first collective back to ~0.5 ms, as with the spin alone)
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
