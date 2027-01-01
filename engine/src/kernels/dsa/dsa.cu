@@ -24,6 +24,7 @@
 #include "model/patches.h"
 #include "kernels/idxsel/csel2.cuh"
 #include "kernels/idxsel/tight.cuh"  // P2126 idx_tight: the pilot bound and the per-row fallback
+#include "kernels/idxsel/score8h.cuh"  // P2127 idx_score_hs: the tight path's score passes, heads one after another
 #include "kernels/idxsel/rsplit.cuh"  // P4820 dsa_rsplit: the row's whole list from the two shares
 #include "kernels/latent/keyfmt.cuh"
 #include "kernels/latent/pf.cuh"
@@ -406,7 +407,18 @@ int g_tight_r = 0;
 // one score pass (kernels/idxsel score.cuh): the base k_score — this rule's 8 heads fill its n8 tile (Nano's P2973
 // k_score_rp, two rows' 4 heads a tile, has nothing to pack here and is not built: score.cuh asserts ≤ 4 heads)
 // k_score's KO form 8 (score.cuh: P1447 idx_score_pipe) — the base's grid
-int g_score_ko = -1;  // tests (idx_score_ko: 0 the base, 8 the pipelined form): −1 by the patch
+int g_score_ko = -1;  // tests (idx_score_ko: 0 the base, 8 the pipelined form, 16 P2127's k_score8h): −1 by the patch
+// P2127 idx_score_hs (common idxsel/score8h.cuh): one score pass by k_score8h (8 rows of one head an n8 tile, the heads
+// one after another: k_score's scores, okeys and candidate set) — k_score's grid; modes 0 (tests), 2 (no skip), 3
+template <int kMode>
+void iscore8h(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int r0, int rows,
+              const idxsel::Keys& K, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
+              uint32_t* ck, int* cg, long cand_ld) {
+  if (imax <= 0 || rows <= 0) return;
+  const dim3 grid((rows + idxsel::kCR - 1) / idxsel::kCR + B, (imax + idxsel::kCG - 1) / idxsel::kCG);  // (row tiles on x)
+  idxsel::k_score8h<R, kMode><<<grid, dim3(256), 0, s>>>(q8, wq, seqs, B, r0, rows, K, st, L, Lk, ldl, T0, cnt, ck, cg,
+                                                         cand_ld);
+}
 template <int KO, int kMode, bool kSkip>
 void score_ko(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, int r0, int rows,
               const idxsel::Keys& K, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
@@ -747,6 +759,10 @@ void idx_score(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, in
                DsaKeys c, float* L, int ldl, cudaStream_t s) {
   const int ul = row_local(max_pos, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
+  if (g_score_ko == 16) {  // (tests: P2127's k_score8h)
+    iscore8h<0>(ul, s, q8, wq, seqs, B, r0, rows, keys_of(c), 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0);
+    return;
+  }
   iscore<0>(ul, s, q8, wq, seqs, B, r0, rows, keys_of(c), 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0, false,
             g_score_ko >= 0);  // (tests: idx_score_ko's form; the engine's P814 decode scores: the base)
 }
@@ -792,8 +808,10 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     // P2126 idx_tight (tight.cuh): the pilot (every 16th local entry) → T0 of about 2 · 2048 candidates a row, one
     // pass over every entry appending those ≥ T0 (room: every entry), k_csel2 (the sampled path's exact top 2048), and
     // the rows whose candidates fell short of 2048 again in full (k_rowfix8). A pass: T0 8 B, cnt 4, smx 4 a row, the
-    // candidates' okeys and tokens [P][ldc], the pilot's okeys [P][ldp]
+    // candidates' okeys and tokens [P][ldc], the pilot's okeys [P][ldp]. P2127 idx_score_hs: the pilot's and the
+    // candidates' passes by k_score8h (the same okeys and candidate set as k_score's)
     constexpr int st = idxsel::kTightSt;
+    const bool hs = patch::on(patch::idx_score_hs);
     const int rk = g_tight_r > 0 ? g_tight_r : idxsel::tight_rank<R>();
     const int np = (nmax + st - 1) / st, ldp = round_up(np, 4), ldc = round_up(nmax, 4);
     const size_t per_row = size_t(ldp) * 4 + size_t(ldc) * sizeof(DsaCand) + 16;
@@ -807,12 +825,18 @@ void idx_select(const uint8_t* q8, const float* wq, const DsaSeq* seqs, int B, i
     uint32_t* Lk = reinterpret_cast<uint32_t*>(cg + size_t(P) * ldc);
     for (int r0 = 0; r0 < M; r0 += P) {
       const int rows = std::min(P, M - r0);
-      iscore<3>(np, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, Lk, ldp, nullptr, nullptr, nullptr, nullptr, 0, false,
-                true);
+      if (hs)
+        iscore8h<3>(np, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, Lk, ldp, nullptr, nullptr, nullptr, nullptr, 0);
+      else
+        iscore<3>(np, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, Lk, ldp, nullptr, nullptr, nullptr, nullptr, 0, false,
+                  true);
       IDX_CHK(s, "idx.sample");
       idxsel::k_t0p<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldp, seqs, B, r0, c.rank, c.nrank, st, rk, T0, cnt, smx);
       IDX_CHK(s, "idx.t0");
-      iscore<2>(nmax, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, nullptr, 0, T0, cnt, ck, cg, ldc, false, true);
+      if (hs)
+        iscore8h<2>(nmax, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, nullptr, 0, T0, cnt, ck, cg, ldc);
+      else
+        iscore<2>(nmax, s, q8, wq, seqs, B, r0, rows, K, st, nullptr, nullptr, 0, T0, cnt, ck, cg, ldc, false, true);
       IDX_CHK(s, "idx.cands");
       idxsel::k_csel2<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ldc, cnt, T0, smx, seqs, B, r0, c.rank, c.nrank,
                                                               cand + (size_t)r0 * LL);

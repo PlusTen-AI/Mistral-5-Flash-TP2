@@ -40,6 +40,11 @@ FitqModel fitq_model() {
   // and the head (rot_out 1, 131072 outputs a rank) by gemm_wc pieces at ≤ 40 rows — the same bits; Glimmer's dk64 /
   // dkf / dcs / dsw stay off (slower on Flash's narrow calls: dsa.iq, sh.w1 / w2 past 16 rows — mg15-spd u9-flat.log)
   m.dws = patch::on(patch::fitq_dws), m.wseq = patch::on(patch::fitq_wseq), m.whd = patch::on(patch::fitq_whd);
+  // P1434 (common FitqModel::wt_end): gemm_wt's PDL trigger after its epilogue — an a16 prompt step of ≤ 32 rows runs
+  // the GDP input group member by member (fitq_linear_n takes the prompt kind only past 64 rows), GDP wk alone by
+  // gemm_wt and wv / wz right behind it on the same workspace (session28 m5f-pdl: its k wrong run to run with the
+  // trigger at its start; decode-kind steps never take gemm_wt here)
+  m.wt_end = patch::on(patch::fitq_wt_end);
   m.a8_pf = g_fitq_a8_pf;
   // P1440 fitq_a8d (lossy, off): the small linears' decode kinds A8 by gemm8d, the A8 operand from the fp32 x_rot
   // (FORMAT.md §4, Mia's — Muse Glimmer's a8_xr) for every A8 call then

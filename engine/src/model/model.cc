@@ -64,6 +64,17 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   CUDA_CHECK(cudaStreamCreateWithFlags(&rd_s_, cudaStreamNonBlocking));  // (P4880)
   for (auto& e : rd_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  // server.fitq_act "a16" (README's option; init's fitq_set_act runs before the engine): the prompt steps' given A8
+  // operands — P4827 pf_gdp_a8 / P4828 pf_ffn_a8 (gdp.inq / w1q on A / FN's int8 rows) and P4861 gdp_owo (gdp.wo's whole
+  // wo on gdp.q8's int8 CORE) — exist only in the A8 prompt form (common fitq: a FitqOp8 is taken under
+  // a8_for(kExl3Prefill) alone), so under a16 every prompt step failed (gdp.wo's qlog::fail; an SP lane's gdp.inq / w1q).
+  // Off there, before the load (no whole wo loaded): every prompt row takes the base calls on A / FN and gdp.wo's input
+  // halves + the all-reduce — the a8 forms keep their patch state (no change to their bits)
+  if (!fitq_model().a8 && !fitq_model().a8_pf) {
+    const bool was = patch::on(patch::pf_gdp_a8) || patch::on(patch::pf_ffn_a8) || patch::on(patch::gdp_owo);
+    patch::set(patch::pf_gdp_a8, false), patch::set(patch::pf_ffn_a8, false), patch::set(patch::gdp_owo, false);
+    if (was) qlog::info("model", "rank %d · fitq_act a16: P4827 / P4828 / P4861 off (A8 prompt operands)", c_.rank);
+  }
   qlog::info("model", "rank %d · patches: %s", c_.rank, patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   // lazy NCCL (core/comm.h): every collective of this engine takes the RDMA transport (P001 rdma_ar + P076
@@ -1674,6 +1685,17 @@ std::vector<double> Engine::expert_take(long* steps) {
   if (ecnt_) CUDA_CHECK(cudaMemsetAsync(ecnt_, 0, c.size() * sizeof(c[0]), s_));
   esteps_ = 0;
   return out;
+}
+
+void Engine::gdp_state_copy(int slot, uint8_t* host) const {
+  if (slot < 0 || slot >= c_.slots) qlog::fail("gdp", "state copy: slot %d", slot);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  const size_t n = gdp_state_bytes();
+  for (int l = 0; l < kGdpLayers; l++) {
+    GdpState st;
+    CUDA_CHECK(cudaMemcpy(&st, d_gst_tbl_ + size_t(l) * c_.slots + slot, sizeof st, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host + size_t(l) * n, st.S, n, cudaMemcpyDeviceToHost));  // (S | conv: one blob)
+  }
 }
 
 void Engine::set_taps(const std::vector<int>& rows) {

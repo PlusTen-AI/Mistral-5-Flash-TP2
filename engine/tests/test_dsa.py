@@ -31,7 +31,10 @@ DeepGEMM logits, the exact softmax).
      rows) at 8,192 (path 1 forced), 122,880, 129,024 and 262,144; P1448's form (nrank 1 over every key, each rank
      its half of a 2048-row lane) at 8,192 and 122,880; two sequences in one call; the fallback forced (T0 rank 1:
      every long row rescored by k_rowfix8; rank 2^30: T0 0, every entry a candidate) — each rank's CAND and the merged
-     IDX / CNT bitwise; µs of both forms (median of 5, rank 0, the engine's 512 MiB workspace) and their stages
+     IDX / CNT bitwise; µs of both forms (median of 5, rank 0, the engine's 512 MiB workspace) and their stages.
+     P2127 idx_score_hs (common idxsel/score8h.cuh k_score8h for the pilot and candidate passes) the same way on every
+     case and arm (its lists = P2126's = the sampled path's = the dense path's), its fp32 scores (mode 0) against
+     k_score's base bit for bit over every (row, local entry) of each case's lists, and its µs beside the two
   RCP (--rcp: dec16 and pf8k only, then this) P4867 dsa_rcp against FlashMLA's own expressions built as the fork
      builds them (bind/flashmla_ref_k.cu, --use_fast_math): the output scale o · __fdividef(1, l) == MqaPol's
      o · rcp(l) bitwise on every fp32 l in [1, 2^16) (random o; the old IEEE o / l: the values that differ), the
@@ -630,6 +633,7 @@ def tight():
     torch.cuda.synchronize()
     print(f"[dsa] tight context built ({time.time() - T0:.0f} s)")
     dflt = m.patch_on("idx_tight")
+    dflt_hs = m.patch_on("idx_score_hs")
 
     def views(form):  # (keys, slot_blocks, rank, nrank) of each list this form makes
         if form == "ps":
@@ -648,11 +652,13 @@ def tight():
             wsr = (512 << 20) // max(1, int(m.ws_bytes(1, max_pos, vs[0][3])))
             calls.append((M, max_pos, sq, q8, wq, vs, wsr))
 
-        def sel(call, v, path, on):
+        def sel(call, v, path, on, hs=False):
             M, max_pos, sq, q8, wq, vs, wsr = call
             m.set_patch("idx_tight", on)
+            m.set_patch("idx_score_hs", hs)
             out = m.select(q8, wq, sq, max_pos, True, v[0], v[1], v[2], v[3], path, wsr)
             m.set_patch("idx_tight", dflt)
+            m.set_patch("idx_score_hs", dflt_hs)
             return out
 
         ok = True
@@ -662,28 +668,44 @@ def tight():
             ref = [sel(call, v, 0, False) for v in vs]      # the dense path
             old = [sel(call, v, 1, False) for v in vs]      # the sampled path (as set)
             arms = [("new", 0)] + [(f"r{r}", r) for r in forced]
-            for an, rk in arms:
-                m.tight_rank(rk)
-                new = [sel(call, v, 1, True) for v in vs]
-                m.tight_rank(0)
-                same = all(torch.equal(new[i], old[i]) and torch.equal(new[i], ref[i]) for i in range(len(vs)))
-                mi = [m.merge(torch.stack(x), sq, M) for x in (new, old)]
-                same_m = torch.equal(mi[0][0], mi[1][0]) and torch.equal(mi[0][1], mi[1][1])
-                ok = ok and same and same_m
-                msg.append(f"{an}: CAND {'=' if same else '≠'} old = dense, IDX/CNT {'=' if same_m else '≠'}")
-        res(f"TIGHT {name}", ok, f"{len(calls)} call(s) × {len(calls[0][5])} list(s) · " + "; ".join(msg[:3])
-            + (f" (+{len(msg) - 3})" if len(msg) > 3 else ""))
+            for hs in (False, True):
+                for an, rk in arms:
+                    m.tight_rank(rk)
+                    new = [sel(call, v, 1, True, hs) for v in vs]
+                    m.tight_rank(0)
+                    same = all(torch.equal(new[i], old[i]) and torch.equal(new[i], ref[i]) for i in range(len(vs)))
+                    mi = [m.merge(torch.stack(x), sq, M) for x in (new, old)]
+                    same_m = torch.equal(mi[0][0], mi[1][0]) and torch.equal(mi[0][1], mi[1][1])
+                    ok = ok and same and same_m
+                    msg.append(f"{'hs ' if hs else ''}{an}: CAND {'=' if same else '≠'} old = dense, "
+                               f"IDX/CNT {'=' if same_m else '≠'}")
+            # P2127's fp32 scores (k_score8h mode 0) against k_score's base, every (row, local entry), bit for bit
+            sb = []
+            for v in vs:
+                m.score_ko(0)
+                L0 = m.score(q8, wq, sq, max_pos, v[0], v[1], v[2], v[3])
+                m.score_ko(16)
+                L1 = m.score(q8, wq, sq, max_pos, v[0], v[1], v[2], v[3])
+                m.score_ko(-1)
+                sb.append(int((L0.view(torch.int32) != L1.view(torch.int32)).sum()))
+            ok = ok and not any(sb)
+            msg.append(f"hs fp32 scores ≠ base in {sum(sb)} of {len(vs)} × {L0.numel()}")
+        bad = [x for x in msg if "≠ old" in x or "IDX/CNT ≠" in x]
+        res(f"TIGHT {name}", ok, f"{len(calls)} call(s) × {len(calls[0][5])} list(s) · {len(msg) - 1 - len(bad)} of "
+            f"{len(msg) - 1} arms CAND = old = dense and IDX/CNT = · {msg[-1]}" + (" · " + "; ".join(bad) if bad else ""))
         if timed_:
             call = calls[0]
             v = call[5][0]
-            for an, on in (("old", False), ("new", True)):
-                us = timed(lambda: sel(call, v, 1, on))
+            for an, on, hs in (("old", False, False), ("new", True, False), ("hs", True, True)):
+                us = timed(lambda: sel(call, v, 1, on, hs))
                 torch.cuda.synchronize()
                 m.set_patch("idx_tight", on)
+                m.set_patch("idx_score_hs", hs)
                 m.staged(True)
                 m.select(call[3], call[4], call[2], call[1], True, v[0], v[1], v[2], v[3], 1, call[6])
                 parts = m.staged(False)
                 m.set_patch("idx_tight", dflt)
+                m.set_patch("idx_score_hs", dflt_hs)
                 print(f"[dsa] TIGHT {name} µs {an}: {us:.0f} · {min(call[0], call[6])} rows a pass · stages "
                       + " ".join(f"{w_} {x * 1e3:.0f}" for w_, x in parts))
 

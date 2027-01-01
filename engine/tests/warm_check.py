@@ -36,6 +36,7 @@ ap.add_argument("--rt", action="store_true", help="real text (engine/tests/rt.tx
 ap.add_argument("--owo-all", action="store_true", help="P4861 gdp_owo off in every step of every arm: lanes forms against the non-lanes forms of the same tokens (equal: P4861 the whole split)")
 ap.add_argument("--forms", action="store_true", help="P4861 gdp_owo ON (its row-kind form, session28 P3): the --owo-all groups at the defaults + a 1,640-row step (lanes 512 / 512 / 512 / 104: an SP part of 52 rows), then the default cold / warm pair; --forms-off P: each group again with patches P off (comma-separated; a same-bits patch: equal hashes)")
 ap.add_argument("--forms-off", default="")
+ap.add_argument("--forms-rep", type=int, default=1, help="--forms: every pass (the defaults, each --forms-off arm) this many times — a form's hash the same in every repeat (a run-to-run race: not)")
 ap.add_argument("--rank", type=int, default=0)
 ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""))
 ap.add_argument("--port", type=int, default=29617)
@@ -175,24 +176,33 @@ if a.forms:
     ]
     say(f"[warm] forms: patches on: gdp_owo {E.patch_on('gdp_owo')} · pf_gdp_a8 {E.patch_on('pf_gdp_a8')} · "
         f"pf_ffn_a8 {E.patch_on('pf_ffn_a8')}")
-    H0 = {}
+    H0, HR = {}, {}
     for off in [()] + ([tuple(a.forms_off.split(","))] if a.forms_off else []):
         tag = f"{'/'.join(off)} off" if off else "defaults"
-        for g in GR:
-            hs = []
-            for nm, P, cuts in g:
-                h = sha(read(P, 0, cuts, off))
-                hs.append((nm, h))
-                if nm.startswith("1640 lanes one") and not off:
-                    say(f"[warm] forms   {nm}: the last step {E.info()}")
-                if not off:
-                    H0[nm] = h
-                elif H0.get(nm) != h:
-                    forms_ok = False
-                    say(f"[warm] forms   {nm}: {tag} {h} ≠ defaults {H0.get(nm)}")
-            eq = len({h for _, h in hs}) == 1
-            forms_ok &= eq
-            say(f"[warm] forms {tag}: {' · '.join(f'{nm} {h}' for nm, h in hs)} → {'ALL SAME' if eq else 'DIFFERENT'}")
+        nrep = 0
+        for rep in range(max(1, a.forms_rep)):
+            rt = tag + (f" rep {rep + 1}" if a.forms_rep > 1 else "")
+            for g in GR:
+                hs = []
+                for nm, P, cuts in g:
+                    h = sha(read(P, 0, cuts, off))
+                    hs.append((nm, h))
+                    if nm.startswith("1640 lanes one") and not off and not rep:
+                        say(f"[warm] forms   {nm}: the last step {E.info()}")
+                    if HR.setdefault((tag, nm), h) != h:
+                        nrep += 1
+                        forms_ok &= bool(off)
+                        say(f"[warm] forms   {nm}: {rt} {h} ≠ rep 1 {HR[(tag, nm)]} (REPEAT DIFFERS)")
+                    if not off:
+                        H0.setdefault(nm, h)
+                    elif H0.get(nm) != h:
+                        forms_ok = False
+                        say(f"[warm] forms   {nm}: {rt} {h} ≠ defaults {H0.get(nm)}")
+                eq = len({h for _, h in hs}) == 1
+                forms_ok &= eq
+                say(f"[warm] forms {rt}: {' · '.join(f'{nm} {h}' for nm, h in hs)} → {'ALL SAME' if eq else 'DIFFERENT'}")
+        if a.forms_rep > 1:
+            say(f"[warm] forms {tag}: {a.forms_rep} repeats · {'every form one hash' if not nrep else f'{nrep} repeat hashes differ'}")
     say(f"[warm] forms: {'every step form the same bits' if forms_ok else 'A SPLIT (see above)'}")
 
 if a.owo_all:

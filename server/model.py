@@ -43,6 +43,12 @@ PROB_DRAFTS = True   # the MTP draws its drafts from its own logits when a seque
 # read run the same chunks.
 CKPT_ALIGN = 64
 
+# MODEL: a slot whose history ends at its last prompt's end (a request that stopped on its first token: no decode row
+# read) is continued in place only at multiples of it; else the slot's checkpoint below restores and the rows from there
+# are read again — so the rows run a cold read's chunks: a prompt step that starts inside a GDP chunk (P2966) has the
+# same arithmetic but other bits than one read of the same tokens (the chunk's earlier positions neutral)
+CONTINUE_ALIGN = CKPT_ALIGN
+
 # MODEL: a prompt's last piece may read up to this many rows past server.chunk (with server.checkpoint_inside and the
 # binding's last_ckpts — the scheduler reads a lone prompt's last piece as one LAST step saving its planned points and
 # P146's prompt-end point inside it: the GDP state at a point can only be copied while a step passes it): a prompt of

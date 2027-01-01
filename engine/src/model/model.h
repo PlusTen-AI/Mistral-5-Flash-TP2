@@ -239,6 +239,9 @@ class Engine {
   // .moe.lat / .moe.routed / .moe.shared, GDP .gdp.o / .gdp.y (both ranks' heads: a gather — a collective, both ranks
   // call taps()), DSA .dsa.o / .idx.nsel / .idx.topk, and embed / hidden
   void set_taps(const std::vector<int>& rows);
+  // tests: every GDP layer's state blob of a slot (this rank's heads: S | conv, gdp_state_bytes() a layer) into host
+  // [kGdpLayers][bytes] — after the stream's work; pending verify records not applied
+  void gdp_state_copy(int slot, uint8_t* host) const;
   // tests (step_prof --experts, the verify step's byte floor; DSV4.1's form): while on, every main-layer MoE call adds
   // its used experts and their bytes on this rank (moe_count_used) to the block's counters and the step runs without
   // its graph (a captured step has no count launch; the same kernels otherwise). expert_take: per block the mean

@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.35 — 2027-01-01
+- speed: long prompts: the indexer's score pass puts 8 rows of one head on the MMA tile (P2127 idx_score_hs) — the same scores and lists; an 8,192-token chunk at 122,880 −31 ms, at 245,760 −67 ms
+- fix: `server.fitq_act = "a16"` works again — its prompt steps no longer stop (P4861 / P4827 / P4828 need the int8 operand and are off under a16), and short prompt steps no longer come out wrong run to run (gemm_wt let the next projections' kernels start under it and rewrite its workspace; now its PDL trigger comes after its epilogue, P1434 fitq_wt_end)
+- fix: a follow-up to a request that stopped on its first token is read from the slot's checkpoint on the 64-token grid instead of in place (CONTINUE_ALIGN 64) — the same bits as a fresh read of the same text
+- common: FITQ `FitqModel::wt_end` (P1434, default off: no change) — gemm_wt's programmatic-launch trigger after its epilogue instead of at its start
+- common: server: `CONTINUE_ALIGN` (server/model.py, default 1: no change) — a slot whose history ends at its last prompt's end off a multiple of it is restored from its checkpoint instead of continued in place
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.34 — 2027-01-01
 - speed: P4861 gdp_owo on again, now chosen by row kind: every prompt step (any size, cold or from the prefix cache) takes the whole-wo form, generated rows the halves — the same reply cold or warm; an 8,192-token chunk −23 / −32 ms at 0 / 122,880, 0.16 GiB a rank more weights
 - speed: long prompts: the indexer's top-2048 pick takes a small pilot and one pass (P2126 idx_tight; a rare short row is redone in full) — the same picks; at 122,880 the pick 221 → 165 ms an 8,192-token chunk

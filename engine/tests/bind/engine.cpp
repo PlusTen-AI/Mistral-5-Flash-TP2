@@ -712,6 +712,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_input_embeds", &set_input_embeds, nogil());
   m.def("set_taps", [](const std::vector<int>& rows) { g_e->set_taps(rows); }, nogil());
   m.def("taps", &taps);
+  m.def("gdp_states", [](int slot) {  // tests: every GDP layer's state blob of a slot (this rank's heads) → uint8 [L][bytes]
+    auto x = torch::empty({long(kGdpLayers), long(gdp_state_bytes())}, torch::dtype(torch::kUInt8));
+    g_e->gdp_state_copy(slot, x.data_ptr<uint8_t>());
+    return x;
+  }, nogil());
   m.def("info", [](bool full) { return g_e->plan_info(full); }, py::arg("full") = false);
   m.def("table", []() { return g_e->table(); });
   m.def("weight_bytes", []() { return g_e->weight_bytes(); });
