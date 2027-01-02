@@ -1272,7 +1272,11 @@ SpecTarget Engine::target() {
         CUDA_CHECK(cudaStreamSynchronize(s_));
         if (agree_buf_) CUDA_CHECK(cudaFree(agree_buf_));
         CUDA_CHECK(cudaMalloc(&agree_buf_, need));
-        CUDA_CHECK(cudaMemset(agree_buf_, 0, need));
+        // the zeroing on s_, ahead of this call's copy and gather: a plain cudaMemset goes to the legacy stream, which
+        // does not order with the non-blocking s_ — it could land after the gather and zero rank 0's part on one rank
+        // only (that rank then verified 0 drafts, the other rank 0's count: different steps, a start hang in the
+        // warm-up's first B 4 round, 12-31 and 01-02)
+        CUDA_CHECK(cudaMemsetAsync(agree_buf_, 0, need, s_));
         agree_cap_ = need;
       }
       int* send = agree_buf_ + size_t(W) * np;
