@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.37 — 2027-01-02
+- a new prompt is read in whole chunks again while other replies decode (1.0.36's 6,144-row pieces undone): pieces cut the longest stall of a running reply (3.39 → 1.99 s) but re-read the weights each step, so the same work took ~5 % longer and the new prompt's first token came later — worse for agent use
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.36 — 2027-01-02
 - smoother streams under load: while other replies decode, a new prompt is read in pieces of 6,144 rows with a decode round after each (decode_chunk) — SparkModelBench P6 c4: longest stall of a running reply 3.39 → 1.99 s, the four-prompt wall 33.6 → 35.4 s, the same output
 - image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
