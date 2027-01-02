@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.36 — 2027-01-02
+- smoother streams under load: while other replies decode, a new prompt is read in pieces of 6,144 rows with a decode round after each (decode_chunk) — SparkModelBench P6 c4: longest stall of a running reply 3.39 → 1.99 s, the four-prompt wall 33.6 → 35.4 s, the same output
+- image `m5f-plus:2903708b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.35 — 2027-01-01
 - speed: long prompts: the indexer's score pass puts 8 rows of one head on the MMA tile (P2127 idx_score_hs) — the same scores and lists; an 8,192-token chunk at 122,880 −31 ms, at 245,760 −67 ms
 - fix: `server.fitq_act = "a16"` works again — its prompt steps no longer stop (P4861 / P4827 / P4828 need the int8 operand and are off under a16), and short prompt steps no longer come out wrong run to run (gemm_wt let the next projections' kernels start under it and rewrite its workspace; now its PDL trigger comes after its epilogue, P1434 fitq_wt_end)

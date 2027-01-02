@@ -99,6 +99,13 @@ memory_free_gib = 5   # 12-31: 6 → 5 (the user), after m5f-mem2's memory fixes
 # pool is the room already: 8.0 → ~7.5 GiB ≈ 1.85M). 16,384 is ~60 ms per 8,192 tokens faster again on long prompts
 # (16,384 @0 5,219 ms = 2,609 per 8,192) but takes +1.72 GiB: pool ≈ 2.00M on A–B, ≈ 1.54M on C–D
 chunk = 12288
+# while other requests decode, a prompt is read in pieces of 6,144 rows with one decode round after each
+# (decode_chunk / decode_rounds): a running reply waits one piece (~1.7 s A8) instead of a whole 12,288-row chunk.
+# SparkModelBench P6 c4 (A–B, 01-02, 3 rounds each, medians): chunk whole 33.63 s wall · max stall 3.39 s;
+# 4,096 36.03 s · 1.43 s; 6,144 35.41 s · 1.99 s — 6,144 the best c4 score (stall under 2 s at the least wall).
+# Same output (only the calls' sizes and order change: a prompt row's bits whatever its piece)
+decode_chunk = 6144
+decode_rounds = 1
 # the stall watch (serve.toml server.stall_s): on — 12-31 an intermittent start hang (both ranks inside kv_pool_init's
 # warm-up, GPUs 96 %) left no line saying where each rank stood; an engine call without progress for 300 s now logs it
 # on both ranks (the binding's phase, the last steps and draft calls, the last op launched, the transport's counts,
